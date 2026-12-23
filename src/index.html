@@ -540,7 +540,7 @@ async function checkPanel() {
   const later = JSON.parse(localStorage.updateLater || "{}");
   if (!update || document.querySelector("dialog[open]") || later.version === update.version && Date.now() < later.until) return;
   $("updateText").textContent = `Commander ${update.version} is ready. Updating takes a few seconds, and running servers stay on.`;
-  $("updateNotes").textContent = update.notes; $("updateNotes").hidden = !update.notes;
+  $("updateNotes").textContent = update.notes.replace(/^```.*$/gm, "").trim(); // the changelog list is in a code block $("updateNotes").hidden = !update.notes;
   $("updateNow").onclick = async () => {
     if (edits.size) return toast("Close this and save your mod changes first.");
     $("updateNow").disabled = $("updateLater").disabled = true; $("updateNow").textContent = "Installing…";
