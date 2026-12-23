@@ -2,6 +2,16 @@
 
 `+` added, `=` changed, `-` removed
 
+## 0.2.0
+
+```diff
++ LAN games (beta): host from the game's own menu and the game shows up in Commander by itself
++ See the players, uptime, memory, errors and crash reason of a LAN game
++ List, kick and ban players in a LAN game after adding one line to Steam (Servers > LAN games)
+= Start, stop, mods and config backups are hidden for LAN games, because only dedicated servers have them
+= The update prompt shows this list without stray formatting lines
+```
+
 ## 0.1.0
 
 ```diff

@@ -1,4 +1,4 @@
-//! Commander: local control panel for Arma Reforger dedicated servers.
+//! Commander: local control panel for Arma Reforger dedicated servers and games hosted from the game itself (LAN games).
 // No console window on Windows.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
 use sysinfo::{Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -19,6 +19,12 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 const DEFAULT_PORT: u16 = 8791;
 const FIRST_RCON_PORT: u64 = 19999;
+/// Remote admin port of a LAN game. Servers get theirs from FIRST_RCON_PORT up.
+const LAN_PORT: u64 = 19998;
+/// The LAN game's id in the server list.
+const LAN: &str = "lan";
+/// Start of the game's program name, ArmaReforgerSteam.exe. Linux cuts process names to 15 letters.
+const GAME: &str = "ArmaReforgerSte";
 const VERSION: &str = match option_env!("COMMANDER_TEST_VERSION") {
     Some(v) => v,
     None => env!("CARGO_PKG_VERSION"),
@@ -56,6 +62,8 @@ struct Panel {
     profile: PathBuf,
     /// Extra start options, split at spaces.
     args: String,
+    /// Remote admin password of a LAN game; only its profile folder is used then.
+    lan: Option<String>,
     /// Held while the config is written or the server is started or restarted.
     lock: Mutex<()>,
     rcon: Mutex<Option<Rcon>>,
@@ -94,8 +102,49 @@ fn server_program(dir: &Path) -> PathBuf {
 fn processes() -> System {
     let mut s = System::new().expect("this system can list processes");
     let what = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).with_cwd(UpdateKind::Always).with_memory().without_tasks();
+    #[cfg(unix)]
+    let what = what.with_environ(UpdateKind::Always); // for game_profile
     s.refresh_processes_specifics(ProcessesToUpdate::All, true, what);
     s
+}
+
+fn is_game(p: &Process) -> bool {
+    let program = p.cmd().first().map(|a| a.to_string_lossy()).unwrap_or_default();
+    // Under Proton the program can be a Windows path.
+    p.name().to_string_lossy().starts_with(GAME) || program.rsplit(['/', '\\']).next().is_some_and(|n| n.starts_with(GAME))
+}
+
+/// The folder where the game keeps its logs. On Linux that is inside the Proton folder Steam made for it.
+#[cfg(unix)]
+fn game_profile(p: &Process) -> Option<PathBuf> {
+    let from_steam = p.environ().iter().find_map(|e| e.to_str()?.strip_prefix("STEAM_COMPAT_DATA_PATH=").map(PathBuf::from));
+    let proton = from_steam.or_else(|| {
+        let library = p.cwd()?.ancestors().find(|a| a.ends_with("steamapps"))?;
+        Some(library.join("compatdata/1874880"))
+    })?;
+    Some(proton.join("pfx/drive_c/users/steamuser/Documents/My Games/ArmaReforger"))
+}
+
+#[cfg(windows)]
+fn game_profile(_: &Process) -> Option<PathBuf> {
+    let documents = match option_env!("COMMANDER_TEST_DOCUMENTS") {
+        Some(d) => PathBuf::from(d),
+        None => {
+            let mut path = [0u16; 260];
+            // SAFETY: the buffer has the MAX_PATH size this call asks for. 5 is the Documents folder, wherever the person moved it.
+            if unsafe { SHGetFolderPathW(std::ptr::null(), 5, std::ptr::null(), 0, path.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            PathBuf::from(String::from_utf16_lossy(path.split(|c| *c == 0).next()?))
+        }
+    };
+    Some(documents.join("My Games").join("ArmaReforger"))
+}
+
+#[cfg(windows)]
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHGetFolderPathW(window: *const u8, folder: i32, token: *const u8, flags: u32, path: *mut u16) -> i32;
 }
 
 /// The same as Ctrl+C in the server's window, so it can shut down properly.
@@ -212,6 +261,12 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     fs::rename(tmp, path)
 }
 
+fn random_password() -> Res<String> {
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).map_err(|e| (500, format!("Can't make a password: {e}")))?;
+    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// What restoring `target` would change compared with `now`.
 fn diff(now: &Value, target: &Value) -> Value {
     let names = |from: &Value, not_in: &Value| -> Vec<Value> {
@@ -266,7 +321,12 @@ impl Panel {
         if args.split_whitespace().any(|a| ["-config", "-profile"].contains(&a)) {
             return bad("Set the config and profile in their own fields, not in the start options.");
         }
-        Ok(Panel { dir, config, profile, args, lock: Mutex::new(()), rcon: Mutex::new(None) })
+        Ok(Panel { dir, config, profile, args, lan: None, lock: Mutex::new(()), rcon: Mutex::new(None) })
+    }
+
+    fn lan(profile: PathBuf, password: String) -> Panel {
+        let (dir, config, args) = Default::default();
+        Panel { dir, config, profile, args, lan: Some(password), lock: Mutex::new(()), rcon: Mutex::new(None) }
     }
 
     fn check_files(&self) -> Res<()> {
@@ -559,7 +619,27 @@ impl Panel {
         })
     }
 
+    /// The game that uses our profile folder, if it is hosting, and its log since hosting began.
+    fn hosted(&self) -> Option<(Proc, String)> {
+        let all = processes();
+        let ours = |p: &&Process| is_game(p) && game_profile(p).as_ref() == Some(&self.profile);
+        let p = all.processes().values().filter(ours).max_by_key(|p| p.memory())?;
+        let path = self.log_path(self.runs().first()?);
+        let started = p.start_time() as f64;
+        if mtime(&path) < started {
+            return None; // still the previous run's log
+        }
+        let log = read_lossy(&path);
+        let part = hosting(&log)?;
+        // Log lines only have a time of day, so count from the log's first line.
+        let wait = (clock(part)? - log.lines().find_map(clock)?).rem_euclid(86400.0);
+        Some((Proc { pid: p.pid().as_u32(), started: started + wait, memory: p.memory() }, part.to_string()))
+    }
+
     fn find(&self) -> Option<Proc> {
+        if self.lan.is_some() {
+            return self.hosted().map(|h| h.0);
+        }
         let all = processes();
         self.find_in(&all).map(|p| Proc { pid: p.pid().as_u32(), started: p.start_time() as f64, memory: p.memory() })
     }
@@ -615,7 +695,23 @@ impl Panel {
         self.spawn()
     }
 
+    fn lan_state(&self) -> Value {
+        let mut out = json!({"name": "LAN game", "running": false, "admin": true});
+        if let Some((p, log)) = self.hosted() {
+            out["running"] = json!(true);
+            out["uptime"] = json!((epoch(SystemTime::now()) - p.started).max(0.0));
+            out["memoryMb"] = json!(p.memory >> 20);
+            out["players"] = json!(players(&log));
+            let address = log.lines().next().and_then(|l| l.split_once("address ")?.1.split(',').next());
+            out["port"] = json!(address.and_then(|a| a.rsplit_once(':')?.1.parse::<u16>().ok()));
+        }
+        out
+    }
+
     fn state(&self) -> Res<Value> {
+        if self.lan.is_some() {
+            return Ok(self.lan_state());
+        }
         let (config, _) = self.read_config()?;
         let game = &config["game"];
         let mut out = json!({
@@ -643,11 +739,8 @@ impl Panel {
         if old.get("rcon").is_some() {
             return bad("Admin controls are already on.");
         }
-        let mut raw = [0u8; 16];
-        getrandom::fill(&mut raw).map_err(|e| (500, format!("Can't make a password: {e}")))?;
-        let password: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let mut new = old.clone();
-        new["rcon"] = json!({"address": "127.0.0.1", "port": port, "password": password, "permission": "admin", "maxClients": 4});
+        new["rcon"] = json!({"address": "127.0.0.1", "port": port, "password": random_password()?, "permission": "admin", "maxClients": 4});
         self.save_config(&old, &new)?;
         Ok(json!({"ok": true}))
     }
@@ -655,16 +748,22 @@ impl Panel {
     /// Run one admin command and return the server's answer.
     fn command(&self, cmd: &str) -> Res<String> {
         let Some(p) = self.find() else { return Err((409, "The server is not running.".into())) };
-        let (config, _) = self.read_config()?;
-        let c = &config["rcon"];
+        if let Some(password) = &self.lan {
+            let c = json!({"password": password, "port": LAN_PORT});
+            return self.command_at(&c, p.pid, cmd).map_err(|(code, e)| (code, if code == 502 { LAN_NO_ANSWER.into() } else { e }));
+        }
+        self.command_at(&self.read_config()?.0["rcon"], p.pid, cmd)
+    }
+
+    fn command_at(&self, c: &Value, pid: u32, cmd: &str) -> Res<String> {
         let Some(password) = c["password"].as_str() else { return Err((409, "Admin controls are off.".into())) };
         let (host, port) = (c["address"].as_str().unwrap_or("127.0.0.1"), c["port"].as_u64().unwrap_or(FIRST_RCON_PORT));
         let host = if host == "0.0.0.0" { "127.0.0.1" } else { host };
         let mut slot = self.rcon.lock().unwrap();
         // The server forgets quiet clients after about 45 seconds. Reuse the session until then, because it allows few.
-        let mut session = match slot.take().filter(|r| r.pid == p.pid && r.used.elapsed() < Duration::from_secs(20)) {
+        let mut session = match slot.take().filter(|r| r.pid == pid && r.used.elapsed() < Duration::from_secs(20)) {
             Some(r) => r,
-            None => Rcon::login(&format!("{host}:{port}"), password, p.pid)?,
+            None => Rcon::login(&format!("{host}:{port}"), password, pid)?,
         };
         let answer = session.run(cmd)?;
         *slot = Some(session);
@@ -737,10 +836,14 @@ impl Panel {
             .map(|(text, count)| json!({"new": !usual.contains(&text), "text": text, "count": count}))
             .collect();
         let lines: Vec<_> = text.lines().collect();
+        let mut tail = lines[lines.len().saturating_sub(200)..].join("\n");
+        if let Some(password) = &self.lan {
+            tail = tail.replace(password, "***"); // the game logs its start options
+        }
         Ok(json!({
             "runs": runs, "run": run, "compared": older.len(), "errors": list,
             "crash": crash_cause(&read_lossy(&self.log_path(run).with_file_name("crash.log"))),
-            "tail": lines[lines.len().saturating_sub(200)..].join("\n"),
+            "tail": tail,
         }))
     }
 }
@@ -755,6 +858,7 @@ fn packet(payload: &[u8]) -> Vec<u8> {
 }
 
 const NO_ANSWER: &str = "The server isn't answering admin commands. If you just turned them on, restart the server. If it's still loading, wait a moment.";
+const LAN_NO_ANSWER: &str = "The game isn't answering admin commands. Under Servers, open LAN games and add the line there to Steam, then start the game again.";
 
 impl Rcon {
     fn login(address: &str, password: &str, pid: u32) -> Res<Rcon> {
@@ -940,6 +1044,29 @@ fn crash_cause(log: &str) -> String {
         .join("\n")
 }
 
+/// The part of a game log since hosting began, if the game is still hosting at the end of it.
+fn hosting(log: &str) -> Option<&str> {
+    let (mut found, mut at) = (None, 0);
+    for line in log.split_inclusive('\n') {
+        let (head, message) = line.split_once(": ").unwrap_or_default();
+        // The category keeps out chat messages with the same words.
+        match head.split_whitespace().nth(1) {
+            Some("NETWORK") if message.starts_with("Starting RPL server") => found = Some(at),
+            Some("NETWORK") if message.starts_with("Starting RPL client") => found = None, // joined someone else
+            Some("ENGINE") if message.starts_with("Game destroyed") => found = None,
+            _ => {}
+        }
+        at += line.len();
+    }
+    found.map(|at| &log[at..])
+}
+
+/// Seconds since midnight from the start of a log line.
+fn clock(line: &str) -> Option<f64> {
+    let mut parts = line.split_whitespace().next()?.splitn(3, ':').map(|p| p.parse::<f64>().ok());
+    Some(parts.next()?? * 3600.0 + parts.next()?? * 60.0 + parts.next()??)
+}
+
 fn players(log: &str) -> Vec<String> {
     let mut names: HashMap<u32, &str> = HashMap::new();
     let mut online = BTreeSet::new();
@@ -948,6 +1075,15 @@ fn players(log: &str) -> Vec<String> {
             let id = rest.split(' ').next().and_then(|h| u32::from_str_radix(h, 16).ok());
             if let (Some(id), Some((_, name))) = (id, rest.split_once(" name=")) {
                 names.insert(id, name);
+            }
+        } else if let Some((_, rest)) = line.split_once(": ### Connecting player: connectionID=") {
+            if let Some((id, name)) = rest.split_once(", Name=")
+                && let Ok(id) = id.parse::<u32>()
+            {
+                online.insert(id);
+                if !name.is_empty() {
+                    names.insert(id, name);
+                }
             }
         } else if let Some((_, id)) = line.split_once(": Player connected: connectionID=") {
             online.extend(id.trim().parse::<u32>());
@@ -964,6 +1100,8 @@ struct App {
     port: u16,
     file: PathBuf,
     servers: Mutex<Vec<Arc<Panel>>>,
+    /// The last LAN game, kept after it ends so its log and crash reason can still be read.
+    lan: Mutex<Option<Arc<Panel>>>,
     /// Set when the saved list can't be read. Saving is refused then, so it isn't overwritten.
     broken: Option<String>,
     /// When we last looked for a new panel version, and what we found.
@@ -972,7 +1110,7 @@ struct App {
 
 impl App {
     fn load(port: u16, file: PathBuf, usual_places: &[PathBuf]) -> App {
-        let mut app = App { port, file, servers: Mutex::new(vec![]), broken: None, update: Mutex::new(None) };
+        let mut app = App { port, file, servers: Mutex::new(vec![]), lan: Mutex::new(None), broken: None, update: Mutex::new(None) };
         let list: Res<Vec<Panel>> = match fs::read_to_string(&app.file) {
             Ok(text) => match serde_json::from_str::<Vec<Value>>(&text) {
                 Ok(entries) => entries.iter().map(Panel::new).collect(),
@@ -1011,7 +1149,41 @@ impl App {
             row["running"] = json!(p.find().is_some());
             row
         });
-        Ok(rows.collect())
+        let lan = self.find_lan().map(|_| json!({"id": LAN, "name": "LAN game", "running": true}));
+        Ok(rows.chain(lan).collect())
+    }
+
+    /// The game this PC hosts right now. Commander never starts one.
+    fn find_lan(&self) -> Option<Arc<Panel>> {
+        let profile = processes().processes().values().filter(|p| is_game(p)).find_map(game_profile)?;
+        let mut last = self.lan.lock().unwrap();
+        let game = match last.clone().filter(|p| p.profile == profile) {
+            Some(p) => p,
+            None => Arc::new(Panel::lan(profile, self.lan_password(&last).ok()?)),
+        };
+        game.hosted()?;
+        *last = Some(game.clone());
+        Some(game)
+    }
+
+    /// Made once and kept, because it also goes into the game's launch options. The guard stops two requests from making two.
+    fn lan_password(&self, _guard: &MutexGuard<Option<Arc<Panel>>>) -> Res<String> {
+        let file = self.file.with_file_name("lan-password.txt");
+        if let Ok(saved) = fs::read_to_string(&file)
+            && !saved.trim().is_empty()
+        {
+            return Ok(saved.trim().to_string());
+        }
+        let password = random_password()?;
+        let folder = self.file.with_file_name("");
+        fs::create_dir_all(folder).and_then(|_| write_atomic(&file, &password)).map_err(fail("Can't save the LAN password"))?;
+        Ok(password)
+    }
+
+    /// Steam launch options that turn on remote admin in the game, for this PC only. "Adress" is the game's own spelling.
+    fn lan_options(&self) -> Res<Value> {
+        let password = self.lan_password(&self.lan.lock().unwrap())?;
+        Ok(json!({"options": format!("-rconIpAdress 127.0.0.1 -rconPort {LAN_PORT} -rconPassword {password}")}))
     }
 
     /// Add a server, or replace the one whose id is given. Never touches the server's own files.
@@ -1223,16 +1395,23 @@ fn route(app: &Arc<App>, req: &mut Request) -> Res<Value> {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let param = |name: &str| query.split('&').filter_map(|p| p.split_once('=')).find(|p| p.0 == name).map_or("", |p| p.1);
-    let panel = || app.get(param("server"));
+    let id = param("server");
+    let panel = || if id == LAN { Err((403, "That only works on dedicated servers, not on a LAN game.".into())) } else { app.get(id) };
+    // The few things that also work on a LAN game.
+    let any = || match id {
+        LAN => app.lan.lock().unwrap().clone().ok_or((404, "No LAN game is being hosted.".into())),
+        _ => app.get(id),
+    };
     if *req.method() == Method::Get {
         return match path {
             "/api/servers" => app.list(),
             "/api/update" => app.update_info(),
             "/api/search" => search(param("q"), param("page")),
-            "/api/state" => panel()?.state(),
+            "/api/lan" => app.lan_options(),
+            "/api/state" => any()?.state(),
             "/api/mods" => panel()?.list_mods(),
             "/api/backups" => panel()?.list_backups(),
-            "/api/log" => panel()?.log(param("run")),
+            "/api/log" => any()?.log(param("run")),
             _ => Err((404, "Not found".into())),
         };
     }
@@ -1249,7 +1428,7 @@ fn route(app: &Arc<App>, req: &mut Request) -> Res<Value> {
         "/api/updates" => panel()?.updates(),
         "/api/restore" => panel()?.restore(&body),
         "/api/admin/enable" => panel()?.enable_admin(app.free_rcon_port()),
-        "/api/admin" => panel()?.admin(&body),
+        "/api/admin" => any()?.admin(&body),
         "/api/start" => panel()?.start(),
         "/api/stop" => panel()?.stop(false),
         "/api/kill" => panel()?.stop(true),
@@ -1549,6 +1728,20 @@ mod tests {
         draft["draft"] = json!(true);
         assert_eq!(pick(json!([draft])), None);
         assert_eq!(pick(json!({"message": "Not Found"})), None);
+    }
+
+    #[test]
+    fn knows_when_the_game_hosts() {
+        let host = "23:59:50.000 NETWORK      : Starting RPL server, listening on address 0.0.0.0:2001, fastValidation=true\n\
+                    23:59:55.000   NETWORK      : ### Connecting player: connectionID=0, Name=Two Words\n\
+                    23:59:56.000 CHAT         : Greg: Game destroyed.\n";
+        let menu = "--------\nLog C:\\x started\n23:50:00.500 ENGINE       : CLI Params: x\n23:58:00.000 ENGINE       : Game destroyed.\n";
+        assert_eq!(hosting(menu), None);
+        assert_eq!(hosting(&format!("{menu}{host}")), Some(host));
+        assert_eq!(players(host), ["Two Words"]);
+        assert_eq!(hosting(&format!("{menu}{host}00:10:00.000 ENGINE       : Game destroyed.\n")), None);
+        assert_eq!(hosting(&format!("{host}00:10:00.000 NETWORK      : Starting RPL client, number of addresses\n")), None);
+        assert_eq!(menu.lines().find_map(clock), Some(85800.5));
     }
 
     #[test]

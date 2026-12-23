@@ -77,6 +77,8 @@ li { border-top: 1px solid var(--line); padding: 10px 4px; }
 .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 2px; background: var(--mute); transition: transform .15s, background .15s; }
 .switch:checked { border-color: #8fd9c480; background: #8fd9c426; }
 .switch:checked::after { transform: translateX(16px); background: var(--mint); }
+.lan .server-only { display: none !important; }
+.lan .cols, .lan .stack { grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
 .scroll { flex: 1; min-height: 0; overflow: auto; }
 pre { margin: 12px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 var(--mono); max-height: 320px; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 14px 16px; color: #d1d4d8; }
 .err { font: 11.5px/1.6 var(--mono); overflow-wrap: anywhere; color: var(--dim); }
@@ -111,15 +113,16 @@ a { color: var(--sky); }
       <div class="gauge"><span class="label">Players</span><b id="gPlayers">--</b></div>
       <div class="gauge"><span class="label">Uptime</span><b id="gUp">--</b></div>
       <div class="gauge"><span class="label">Memory</span><b id="gMem">--</b></div>
-      <div class="gauge"><span class="label">Mods on</span><b id="modCount">--</b></div>
+      <div class="gauge server-only"><span class="label">Mods on</span><b id="modCount">--</b></div>
     </div>
     <div class="power">
+      <button class="up" id="lanOpen" hidden>LAN game</button>
       <button id="serversOpen">Servers</button>
       <button id="admin">Admin</button>
-      <button class="main" id="start" hidden>Start</button>
-      <button id="restart" hidden>Restart</button>
-      <button class="danger" id="stop" hidden>Stop</button>
-      <button class="danger" id="kill" hidden>Force stop</button>
+      <button class="main server-only" id="start" hidden>Start</button>
+      <button class="server-only" id="restart" hidden>Restart</button>
+      <button class="danger server-only" id="stop" hidden>Stop</button>
+      <button class="danger server-only" id="kill" hidden>Force stop</button>
     </div>
   </header>
 
@@ -128,7 +131,7 @@ a { color: var(--sky); }
   </section>
 
   <div class="cols">
-    <section class="panel">
+    <section class="panel server-only">
       <div class="row">
         <h2 class="grow">Mods</h2>
         <input type="search" id="filter" placeholder="Find a mod" aria-label="Find a mod">
@@ -156,7 +159,7 @@ a { color: var(--sky); }
           <details id="tailBox"><summary>Full log (last 200 lines)</summary><pre id="tail"></pre></details>
         </div>
       </section>
-      <section class="panel">
+      <section class="panel server-only">
         <div class="row"><h2 class="grow">Config backups</h2><button id="undo" disabled>Undo last change</button></div>
         <ul id="backups" class="list"></ul>
       </section>
@@ -192,6 +195,12 @@ a { color: var(--sky); }
     <label>Start options<input type="text" name="args"></label>
     <div class="row"><button class="main" id="serverSave">Save server</button><button type="button" id="serverCancel">Cancel</button></div>
   </form>
+  <details id="lanBox">
+    <summary>LAN games</summary>
+    <p class="dim" style="margin-top:12px">Host from the game's own menu on this computer, and the LAN game shows up in Commander by itself. You see its players, uptime, memory and errors. Starting, stopping, mods and config backups only work on dedicated servers.</p>
+    <p class="dim" style="margin:12px 0">To list, kick and ban players too, do this once: in Steam, right-click Arma Reforger, choose Properties, and paste this line into Launch Options after anything already there. Then start the game again. The line contains a password, so keep it to yourself.</p>
+    <div class="row"><input type="text" id="lanOptions" class="grow" readonly aria-label="Launch options for LAN games"><button id="lanCopy">Copy</button></div>
+  </details>
 </dialog>
 <dialog class="panel" id="adminBox" aria-labelledby="adminTitle">
   <div class="row"><h2 class="grow" id="adminTitle">Admin</h2><button id="adminClose">Close</button></div>
@@ -236,13 +245,13 @@ async function api(path, body) {
 function drawState() {
   const on = state.running, h = Math.floor(state.uptime / 3600), min = Math.floor(state.uptime / 60) % 60;
   $("name").textContent = state.name || "Arma server";
-  $("gState").textContent = on ? "Running" : "Stopped";
+  $("gState").textContent = on ? "Running" : server === "lan" ? "Ended" : "Stopped";
   $("gState").className = on ? "live" : "";
-  $("gPlayers").textContent = on ? `${state.players.length}/${state.maxPlayers}` : "--";
+  $("gPlayers").textContent = on ? state.players.length + (state.maxPlayers ? `/${state.maxPlayers}` : "") : "--";
   $("gUp").textContent = on ? (h ? `${h}h ${min}m` : `${min}m`) : "--";
   $("gMem").textContent = on && state.memoryMb ? `${(state.memoryMb / 1024).toFixed(1)} GB` : "--";
   const sub = [busy, on && state.needsRestart && !busy && "Restart to use the saved config", on && state.players.join(", "),
-    (state.scenario || "").split("/").pop().replace(".conf", ""), `port ${state.port}`].filter(Boolean).join(" · ");
+    (state.scenario || "").split("/").pop().replace(".conf", ""), state.port && `port ${state.port}`, server === "lan" && !on && "The game stopped hosting"].filter(Boolean).join(" · ");
   if ($("status").textContent !== sub) $("status").textContent = sub;
   $("start").hidden = on; $("stop").hidden = $("restart").hidden = !on;
   $("start").disabled = $("stop").disabled = $("restart").disabled = !!busy;
@@ -254,6 +263,7 @@ async function poll() {
     if (!state.running) stopSince = 0;
     if (busy === "Stopping…" && !state.running || busy === "Starting…" && state.running) busy = "";
     drawState();
+    await loadServers(); // a LAN game can appear or end at any time
     await loadLog();
   } catch (e) { $("status").textContent = e instanceof TypeError ? "Commander isn't running. Open it again from the app launcher or Start menu." : e.message; }
 }
@@ -276,22 +286,29 @@ function openServer(id) { localStorage.server = id; location.reload(); }
 function editServer(s) {
   const f = $("serverForm");
   f.reset(); f.hidden = false; f.dataset.id = s?.id || "";
-  $("serverHint").textContent = s ? `Changing ${s.name || s.dir}` : "The server must already be installed on this computer and have a config file.";
+  $("serverHint").textContent = s ? `Changing ${s.name || s.dir}` : "The server must already be installed on this computer and have a config file. Hosting from the game's menu instead? Just start hosting, and the LAN game opens here by itself.";
   for (const k of ["dir", "config", "profile", "args"]) f.elements[k].value = s ? s[k] : k === "args" ? "-maxFPS 60" : "";
   f.elements.dir.focus();
 }
 function drawServers() {
   $("servers").replaceChildren(...servers.map(s => el("li", { className: "row" },
-    el("div", { className: "grow" }, el("div", { textContent: (s.name || "Config can't be read") + (s.running ? " · running" : "") }), el("div", { className: "uid", textContent: s.config })),
+    el("div", { className: "grow" }, el("div", { textContent: (s.name || "Config can't be read") + (s.running ? " · running" : "") }), el("div", { className: "uid", textContent: s.config || "Hosted from the game on this computer" })),
     el("button", { textContent: s.id === server ? "Open now" : "Open", disabled: s.id === server, onclick: () => openServer(s.id) }),
-    el("button", { textContent: "Edit", onclick: () => editServer(s) }),
+    ...(s.id === "lan" ? [] : [el("button", { textContent: "Edit", onclick: () => editServer(s) }),
     el("button", { className: "danger", textContent: "Remove", onclick: async () => {
       if (!confirm(`Remove ${s.name || s.dir} from this list? Its files stay, and it keeps running if it is on.`)) return;
       try { await api("servers/forget", { id: s.id }); if (s.id === server) return openServer(""); await loadServers(); } catch (e) { toast(e.message); }
-    } }))));
+    } })]))));
+  $("lanOpen").hidden = server === "lan" || !servers.some(s => s.id === "lan");
   $("serverAdd").hidden = !servers.length;
 }
-async function loadServers() { servers = await api("servers"); drawServers(); }
+async function loadServers() {
+  const list = await api("servers");
+  if (JSON.stringify(list) !== JSON.stringify(servers)) { servers = list; drawServers(); } // redrawing under the mouse would drop clicks
+}
+$("lanOpen").onclick = () => openServer("lan");
+$("lanBox").ontoggle = () => api("lan").then(r => $("lanOptions").value = r.options, e => toast(e.message));
+$("lanCopy").onclick = () => navigator.clipboard.writeText($("lanOptions").value).then(() => toast("Copied."), () => { $("lanOptions").select(); toast("Press Ctrl+C to copy."); });
 $("serversOpen").onclick = () => { $("serverForm").hidden = !!servers.length; $("serversBox").showModal(); loadServers().catch(e => toast(e.message)); };
 $("serversClose").onclick = () => $("serversBox").close();
 $("serverAdd").onclick = () => editServer();
@@ -310,7 +327,7 @@ async function drawAdmin() {
   if (!$("adminBox").open) return;
   $("adminOff").hidden = state.admin; $("adminOn").hidden = !state.admin;
   let list = [], note = "";
-  if (state.admin && !state.running) note = "The server is stopped. Start it to see who is online.";
+  if (state.admin && !state.running) note = server === "lan" ? "The game stopped hosting." : "The server is stopped. Start it to see who is online.";
   else if (state.admin) {
     try { list = (await admin("players")).players; note = list.length ? "" : "Nobody is online."; } catch (e) { note = e.message; }
   }
@@ -540,7 +557,7 @@ async function checkPanel() {
   const later = JSON.parse(localStorage.updateLater || "{}");
   if (!update || document.querySelector("dialog[open]") || later.version === update.version && Date.now() < later.until) return;
   $("updateText").textContent = `Commander ${update.version} is ready. Updating takes a few seconds, and running servers stay on.`;
-  $("updateNotes").textContent = update.notes.replace(/^```.*$/gm, "").trim(); // the changelog list is in a code block $("updateNotes").hidden = !update.notes;
+  $("updateNotes").textContent = update.notes.replace(/^```.*$/gm, "").trim(); $("updateNotes").hidden = !update.notes; // the changelog list is in a code block
   $("updateNow").onclick = async () => {
     if (edits.size) return toast("Close this and save your mod changes first.");
     $("updateNow").disabled = $("updateLater").disabled = true; $("updateNow").textContent = "Installing…";
@@ -564,11 +581,15 @@ checkPanel(); setInterval(checkPanel, 36e5);
     await loadServers();
     if (!servers.length) {
       $("status").textContent = "No server yet"; $("admin").hidden = true;
-      $("serversBox").showModal(); return editServer();
+      drawServers(); $("serversBox").showModal();
+      setInterval(async () => { await loadServers().catch(() => {}); if (servers.length && !$("serverForm").elements.dir.value) openServer(servers[0].id); }, 3000);
+      return editServer();
     }
     if (!servers.some(s => s.id === server)) server = localStorage.server = servers[0].id;
   } catch (e) { $("status").textContent = e.message; return; }
-  loadConfig().catch(e => toast(e.message));
+  const lan = server === "lan";
+  document.querySelector(".app").classList.toggle("lan", lan); drawServers();
+  if (!lan) loadConfig().catch(e => toast(e.message));
   (async function loop() { if (!document.hidden) await poll(); pollTimer = setTimeout(loop, 3000); })();
 })();
 </script>

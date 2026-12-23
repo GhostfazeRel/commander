@@ -1,6 +1,6 @@
 # Commander
 
-A small control panel for Arma Reforger dedicated servers, for Windows and Linux. It runs on the same machine as the
+A small control panel for Arma Reforger dedicated servers, and for LAN games you host from the game, for Windows and Linux. It runs on the same machine as the
 server and opens in your browser.
 
 - **Server:** start, stop, restart, force stop; players, uptime, memory. Servers keep running if Commander closes.
@@ -9,11 +9,12 @@ server and opens in your browser.
 - **Undo:** every save first copies the config. Restore any copy with one click.
 - **Admin:** list, kick, ban and unban players.
 - **Several servers:** switch between them, also when they share one folder and only the config differs.
+- **LAN games (beta):** host from the game's own menu and the game shows up in Commander by itself, see [below](#lan-games-beta).
 - **Updates itself:** asks when a new version is out, checks its SHA-256, installs it and restarts. Servers keep running.
 
 ## Install
 
-You need a Reforger server that already has a config file.
+You need a Reforger server that already has a config file, or the game itself for LAN games.
 
 ### Windows 10 or 11
 
@@ -47,6 +48,17 @@ Install [Rust](https://rustup.rs), then run `cargo build --release`. On Linux, `
 Commander looks for a server in `reforger-server` and `arma-reforger-server` in your home folder, and in the Steam library.
 If yours is elsewhere, type its folder in. To close Commander, press **Quit** at the bottom of the page.
 
+## LAN games (beta)
+
+Start hosting from the game's menu on the same computer, and a **LAN game** button appears in Commander. It goes away when you
+stop hosting. You see players, uptime, memory, errors and the crash reason. Commander never starts or closes the game, and
+starting, stopping, mods and config backups stay features of dedicated servers.
+
+To list, kick and ban players, open **Servers > LAN games** in Commander, copy the line there and add it to the game's launch
+options in Steam once. It turns on the game's remote admin with a random password, reachable from that computer only.
+
+This was built from the game's logs and program, and not yet tried with a real hosted game. If something doesn't work, please open an issue.
+
 ## Server on another machine
 
 Run Commander there, then connect from your own computer and open http://127.0.0.1:8791:
@@ -62,8 +74,8 @@ Rented servers that only give you a web page are not supported.
 
 - Changes apply after a server restart.
 - "Turn on admin controls" adds an `rcon` block to the config with a random password, reachable from that machine only.
-- Passwords are never sent to the page, but config backups (`<config>.bak-panel-<date>`) contain them, like the config itself.
-- Your server list is in `~/.config/commander/servers.json`, on Windows in `%APPDATA%\commander\servers.json`. Turned-off mods are kept in `panel-mods-off*.json` next to the config.
+- Server passwords are never sent to the page (only the LAN game line shows its own password), but config backups (`<config>.bak-panel-<date>`) contain them, like the config itself.
+- Your server list is in `~/.config/commander/servers.json`, on Windows in `%APPDATA%\commander\servers.json`. The LAN game password is in `lan-password.txt` next to it. Turned-off mods are kept in `panel-mods-off*.json` next to the config.
 - Another port: `commander --port 9000`.
 
 Tests: `cargo test` and `python3 tests/e2e.py`. Neither starts an Arma server.
