@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Commander</title>
+<style>
+/* Same look as Command Center: flat graphite, hairlines, big thin readouts, one mint accent. */
+:root {
+  color-scheme: dark;
+  --bg: #0a0b0d; --panel: #111215; --raise: #17181c; --line: #212328; --line2: #2e3137;
+  --text: #ecedef; --dim: #8b9099; --mute: #575b63;
+  --mint: #8fd9c4; --sky: #7fb4d9; --bad: #e07a7a; --warn: #d9b46f;
+  --grad: linear-gradient(90deg, var(--mint), var(--sky));
+  --display: "Inter Display", Inter, Geist, system-ui, sans-serif;
+  --mono: "Geist Mono", "JetBrains Mono", ui-monospace, monospace;
+}
+* { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--line2) transparent; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.55 Geist, Inter, system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+body::after { content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 10; opacity: .05; mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"); }
+.app { height: 100vh; padding: 24px; display: flex; flex-direction: column; gap: 20px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 24px 28px; min-width: 0; }
+.cols { flex: 1; min-height: 0; display: grid; gap: 20px; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
+.stack { display: grid; grid-template-rows: minmax(0, 1.2fr) minmax(0, 1fr); gap: 20px; min-height: 0; }
+.cols .panel { display: flex; flex-direction: column; min-height: 0; }
+[hidden] { display: none !important; }
+p { margin: 0; }
+
+header.panel { display: flex; align-items: center; gap: 20px; padding: 0 28px; min-height: 86px; position: relative; overflow: hidden; flex: none; }
+header::before { content: ""; position: absolute; inset: 0 0 auto; height: 2px; background: var(--grad); opacity: .75; }
+.logo { width: 38px; height: 38px; flex: none; border: 1px solid var(--line2); border-radius: 4px; display: grid; place-items: center; font: 600 12px var(--mono); letter-spacing: .06em; }
+h1 { font: 600 13px/1.3 Geist, Inter, sans-serif; margin: 0; letter-spacing: .34em; text-transform: uppercase; overflow-wrap: anywhere; }
+.sub { color: var(--dim); font-size: 12px; margin-top: 4px; }
+.gauges { margin-left: auto; display: flex; align-self: stretch; }
+.gauge { display: flex; flex-direction: column; justify-content: center; gap: 8px; padding: 0 22px; border-left: 1px solid var(--line); }
+.gauge b { font: 300 25px/1 var(--display); letter-spacing: -.01em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.gauge b.live { color: var(--mint); }
+.power { display: flex; gap: 8px; }
+
+h2, .label { font: 600 10.5px/1.4 var(--mono); text-transform: uppercase; letter-spacing: .2em; color: var(--dim); margin: 0; }
+footer { flex: none; text-align: center; font: 11px/1 var(--mono); color: var(--dim); margin: -4px 0 -8px; }
+footer button { border: 0; padding: 0; background: none !important; font: inherit; color: inherit; letter-spacing: 0; text-decoration: underline; }
+footer b { font-weight: 600; letter-spacing: .2em; text-transform: uppercase; }
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.grow { flex: 1; min-width: 0; }
+.dim { color: var(--dim); font-size: 12.5px; }
+.warn { color: var(--warn); font-size: 12.5px; }
+.bad { color: var(--bad); }
+
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; border: 1px solid var(--line2); background: none; border-radius: 4px; padding: 10px 20px; font-size: 13px; letter-spacing: .04em; white-space: nowrap; transition: background .15s, border-color .15s; }
+button:hover:not(:disabled) { background: var(--raise); border-color: #444850; }
+button:disabled { opacity: .35; cursor: default; }
+button.main { background: var(--mint); border-color: var(--mint); color: #0a1411; font-weight: 600; }
+button.main:hover:not(:disabled) { background: #a5e4d2; border-color: #a5e4d2; }
+button.danger { color: var(--bad); }
+button.small { padding: 5px 11px; font: 12px var(--mono); letter-spacing: 0; }
+button.up { color: var(--mint); border-color: #8fd9c455; }
+:focus-visible { outline: 1px solid var(--mint); outline-offset: 3px; }
+input[type=search], input[type=text], select { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 8px 13px; font-size: 13px; min-width: 0; }
+input::placeholder { color: var(--dim); }
+select option { background: var(--panel); }
+
+ul { list-style: none; margin: 14px 0 0; padding: 0; }
+li { border-top: 1px solid var(--line); padding: 10px 4px; }
+.list, #mods { overflow: auto; min-height: 0; }
+#mods { flex: 1; }
+#mods li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto 104px; gap: 14px; align-items: center; padding-left: 12px; position: relative; }
+#mods li:hover { background: var(--raise); }
+#mods li.changed { background: var(--raise); }
+#mods li.changed::before { content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 2px; background: var(--grad); }
+#mods label { overflow-wrap: anywhere; cursor: pointer; }
+#mods input[type=text] { grid-column: 4; width: 100%; padding: 6px 10px; font: 12px var(--mono); }
+#mods input:disabled { opacity: .4; }
+.switch { appearance: none; width: 34px; height: 18px; margin: 0; border-radius: 4px; border: 1px solid var(--line2); background: var(--bg); position: relative; cursor: pointer; transition: background .15s, border-color .15s; }
+.switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 2px; background: var(--mute); transition: transform .15s, background .15s; }
+.switch:checked { border-color: #8fd9c480; background: #8fd9c426; }
+.switch:checked::after { transform: translateX(16px); background: var(--mint); }
+.scroll { flex: 1; min-height: 0; overflow: auto; }
+pre { margin: 12px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 var(--mono); max-height: 320px; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 14px 16px; color: #d1d4d8; }
+.err { font: 11.5px/1.6 var(--mono); overflow-wrap: anywhere; color: var(--dim); }
+#newErrors .err { color: var(--text); border-left: 2px solid var(--bad); padding-left: 12px; }
+summary { cursor: pointer; margin-top: 14px; font-size: 13px; color: var(--dim); }
+#crash { flex: none; }
+#crash pre { max-height: 130px; }
+#toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); max-width: 90vw; z-index: 2; background: var(--raise); border-color: var(--line2); padding: 14px 20px; }
+dialog { width: min(720px, calc(100vw - 32px)); max-height: 80vh; color: inherit; overflow: auto; }
+dialog::backdrop { background: #000a; }
+dialog li.row { padding: 12px 4px; }
+form { margin-top: 18px; display: grid; gap: 14px; border-top: 1px solid var(--line); padding-top: 18px; }
+form label { display: grid; gap: 6px; font-size: 13px; }
+a { color: var(--sky); }
+.uid { font: 11px var(--mono); color: var(--dim); overflow-wrap: anywhere; }
+@media (max-width: 1150px) {
+  .app { height: auto; } .cols, .stack { display: flex; flex-direction: column; }
+  header.panel { flex-wrap: wrap; padding: 20px; } .gauges { order: 1; width: 100%; margin: 0; flex-wrap: wrap; row-gap: 14px; } .gauge:first-child { border: 0; padding-left: 0; } .power { margin-left: auto; }
+  #mods { max-height: 70vh; } .list { max-height: 340px; }
+}
+@media (max-width: 600px) { .app { padding: 10px; } .panel { padding: 18px 16px; } #mods li { grid-template-columns: auto minmax(0, 1fr) 90px; } #mods .up { grid-column: 2; justify-self: start; } #mods input[type=text] { grid-column: 3; grid-row: 1; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="panel">
+    <div class="logo" aria-hidden="true">CR</div>
+    <div class="title"><h1 id="name">Arma server</h1><p class="sub" id="status" role="status">Loading…</p></div>
+    <div class="gauges">
+      <div class="gauge"><span class="label">Server</span><b id="gState">--</b></div>
+      <div class="gauge"><span class="label">Players</span><b id="gPlayers">--</b></div>
+      <div class="gauge"><span class="label">Uptime</span><b id="gUp">--</b></div>
+      <div class="gauge"><span class="label">Memory</span><b id="gMem">--</b></div>
+      <div class="gauge"><span class="label">Mods on</span><b id="modCount">--</b></div>
+    </div>
+    <div class="power">
+      <button id="serversOpen">Servers</button>
+      <button id="admin">Admin</button>
+      <button class="main" id="start" hidden>Start</button>
+      <button id="restart" hidden>Restart</button>
+      <button class="danger" id="stop" hidden>Stop</button>
+      <button class="danger" id="kill" hidden>Force stop</button>
+    </div>
+  </header>
+
+  <section class="panel" id="crash" hidden>
+    <h2 class="bad">The last run crashed</h2><pre id="crashText"></pre>
+  </section>
+
+  <div class="cols">
+    <section class="panel">
+      <div class="row">
+        <h2 class="grow">Mods</h2>
+        <input type="search" id="filter" placeholder="Find a mod" aria-label="Find a mod">
+        <button id="addMods">Add mods</button>
+        <button id="check">Check for updates</button>
+        <button class="up" id="updateAll" hidden></button>
+      </div>
+      <div class="row" id="saveBar" hidden style="margin-top:14px">
+        <span class="grow warn" id="saveText"></span>
+        <button id="discard">Discard</button><button class="main" id="save">Save</button>
+      </div>
+      <ul id="mods"></ul>
+    </section>
+
+    <div class="stack">
+      <section class="panel">
+        <div class="row">
+          <h2 class="grow">Problems</h2>
+          <select id="run" aria-label="Server run"></select>
+        </div>
+        <div class="scroll">
+          <p class="dim" id="errSummary" style="margin-top:8px"></p>
+          <ul id="newErrors"></ul>
+          <details id="usualBox"><summary id="usualTitle"></summary><ul id="usualErrors"></ul></details>
+          <details id="tailBox"><summary>Full log (last 200 lines)</summary><pre id="tail"></pre></details>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="row"><h2 class="grow">Config backups</h2><button id="undo" disabled>Undo last change</button></div>
+        <ul id="backups" class="list"></ul>
+      </section>
+    </div>
+  </div>
+  <footer><b>Commander</b> <span id="version">{VERSION}</span> · <button id="quit">Quit</button></footer>
+</div>
+<dialog class="panel" id="updateBox" aria-labelledby="updateTitle">
+  <h2 id="updateTitle">Commander update</h2>
+  <p style="margin:14px 0" id="updateText"></p>
+  <pre id="updateNotes"></pre>
+  <div class="row" style="margin-top:18px"><button class="main" id="updateNow">Update now</button><button id="updateLater">Later</button></div>
+</dialog>
+<dialog class="panel" id="addBox" aria-labelledby="addTitle">
+  <div class="row"><h2 class="grow" id="addTitle">Add mods</h2><button id="addClose">Close</button></div>
+  <form class="row" id="searchForm" style="display:flex">
+    <input type="search" id="query" class="grow" placeholder="Search the Arma Workshop" aria-label="Search the Arma Workshop" maxlength="80">
+    <button class="main" id="searchGo">Search</button>
+  </form>
+  <p class="dim" id="searchNote" role="status" style="margin-top:12px"></p>
+  <ul id="results"></ul>
+  <button id="more" style="margin-top:14px" hidden>Show more</button>
+</dialog>
+<dialog class="panel" id="serversBox" aria-labelledby="serversTitle">
+  <div class="row"><h2 class="grow" id="serversTitle">Servers</h2><button id="serversClose">Close</button></div>
+  <ul id="servers"></ul>
+  <button id="serverAdd" style="margin-top:14px">Add a server</button>
+  <form id="serverForm" hidden>
+    <p class="dim" id="serverHint"></p>
+    <label>Server folder<input type="text" name="dir" required placeholder="/home/you/reforger-server or C:\ReforgerServer"><span class="dim">The folder with the ArmaReforgerServer program.</span></label>
+    <label>Config file<input type="text" name="config" placeholder="config.json in the server folder"></label>
+    <label>Profile folder<input type="text" name="profile" placeholder="profile in the server folder"><span class="dim">Where the server keeps its logs and downloaded mods.</span></label>
+    <label>Start options<input type="text" name="args"></label>
+    <div class="row"><button class="main" id="serverSave">Save server</button><button type="button" id="serverCancel">Cancel</button></div>
+  </form>
+</dialog>
+<dialog class="panel" id="adminBox" aria-labelledby="adminTitle">
+  <div class="row"><h2 class="grow" id="adminTitle">Admin</h2><button id="adminClose">Close</button></div>
+  <div id="adminOff" hidden>
+    <p style="margin:14px 0">Admin controls let this panel list, kick and ban players. Turning them on adds remote admin to the server config, with a random password, reachable from this PC only. A backup is made first.</p>
+    <button class="main" id="adminEnable">Turn on admin controls</button>
+  </div>
+  <div id="adminOn" hidden>
+    <p class="dim" id="adminNote" style="margin-top:12px"></p>
+    <ul id="players"></ul>
+    <div class="row" id="banOptions" style="margin-top:14px">
+      <label class="dim" for="banFor">Ban length</label>
+      <select id="banFor"><option value="3600">1 hour</option><option value="86400">1 day</option><option value="604800">7 days</option><option value="0">Permanent</option></select>
+      <input type="text" id="banWhy" class="grow" maxlength="100" placeholder="Ban reason (optional)" aria-label="Ban reason">
+    </div>
+    <div class="row" style="margin-top:22px"><h2 class="grow">Bans</h2><button id="showBans">Show bans</button></div>
+    <ul id="bans"></ul>
+  </div>
+</dialog>
+<div id="toast" class="panel" role="alert" hidden></div>
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+let server = localStorage.server || "", servers = [];
+let state = {}, mods = [], rev = "", edits = new Map(), backups = [], backupRev = "", busy = "", stopSince = 0, lastLog = "", latest = {}, toastTimer, pollTimer;
+
+function toast(text) {
+  (document.querySelector("dialog[open]") || document.body).append($("toast")); // stay above an open dialog
+  $("toast").textContent = text; $("toast").hidden = false;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => $("toast").hidden = true, 7000);
+}
+async function api(path, body) {
+  const [name, query] = path.split("?");
+  const r = await fetch(`/api/${name}?server=${server}${query ? "&" + query : ""}`, body && { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error);
+  return data;
+}
+
+// ---- server ----
+function drawState() {
+  const on = state.running, h = Math.floor(state.uptime / 3600), min = Math.floor(state.uptime / 60) % 60;
+  $("name").textContent = state.name || "Arma server";
+  $("gState").textContent = on ? "Running" : "Stopped";
+  $("gState").className = on ? "live" : "";
+  $("gPlayers").textContent = on ? `${state.players.length}/${state.maxPlayers}` : "--";
+  $("gUp").textContent = on ? (h ? `${h}h ${min}m` : `${min}m`) : "--";
+  $("gMem").textContent = on && state.memoryMb ? `${(state.memoryMb / 1024).toFixed(1)} GB` : "--";
+  const sub = [busy, on && state.needsRestart && !busy && "Restart to use the saved config", on && state.players.join(", "),
+    (state.scenario || "").split("/").pop().replace(".conf", ""), `port ${state.port}`].filter(Boolean).join(" · ");
+  if ($("status").textContent !== sub) $("status").textContent = sub;
+  $("start").hidden = on; $("stop").hidden = $("restart").hidden = !on;
+  $("start").disabled = $("stop").disabled = $("restart").disabled = !!busy;
+  $("kill").hidden = !(on && stopSince && Date.now() - stopSince > 20000);
+}
+async function poll() {
+  try {
+    state = await api("state");
+    if (!state.running) stopSince = 0;
+    if (busy === "Stopping…" && !state.running || busy === "Starting…" && state.running) busy = "";
+    drawState();
+    await loadLog();
+  } catch (e) { $("status").textContent = e instanceof TypeError ? "Commander isn't running. Open it again from the app launcher or Start menu." : e.message; }
+}
+async function act(path, label) {
+  const n = state.players?.length;
+  if (path !== "start" && n && !confirm(`${plural(n, "player")} online will be disconnected. Continue?`)) return;
+  if (path === "stop" || path === "restart") stopSince = Date.now();
+  busy = label; drawState();
+  try { await api(path, {}); if (path === "restart") stopSince = 0; } catch (e) { toast(e.message); busy = ""; }
+  if (path !== "stop") busy = "";
+  poll();
+}
+$("start").onclick = () => act("start", "Starting…");
+$("stop").onclick = () => act("stop", "Stopping…");
+$("restart").onclick = () => act("restart", "Restarting…");
+$("kill").onclick = () => confirm("Force stop the server? Anything it hasn't saved is lost.") && api("kill", {}).then(poll, e => toast(e.message));
+
+// ---- server list ----
+function openServer(id) { localStorage.server = id; location.reload(); }
+function editServer(s) {
+  const f = $("serverForm");
+  f.reset(); f.hidden = false; f.dataset.id = s?.id || "";
+  $("serverHint").textContent = s ? `Changing ${s.name || s.dir}` : "The server must already be installed on this computer and have a config file.";
+  for (const k of ["dir", "config", "profile", "args"]) f.elements[k].value = s ? s[k] : k === "args" ? "-maxFPS 60" : "";
+  f.elements.dir.focus();
+}
+function drawServers() {
+  $("servers").replaceChildren(...servers.map(s => el("li", { className: "row" },
+    el("div", { className: "grow" }, el("div", { textContent: (s.name || "Config can't be read") + (s.running ? " · running" : "") }), el("div", { className: "uid", textContent: s.config })),
+    el("button", { textContent: s.id === server ? "Open now" : "Open", disabled: s.id === server, onclick: () => openServer(s.id) }),
+    el("button", { textContent: "Edit", onclick: () => editServer(s) }),
+    el("button", { className: "danger", textContent: "Remove", onclick: async () => {
+      if (!confirm(`Remove ${s.name || s.dir} from this list? Its files stay, and it keeps running if it is on.`)) return;
+      try { await api("servers/forget", { id: s.id }); if (s.id === server) return openServer(""); await loadServers(); } catch (e) { toast(e.message); }
+    } }))));
+  $("serverAdd").hidden = !servers.length;
+}
+async function loadServers() { servers = await api("servers"); drawServers(); }
+$("serversOpen").onclick = () => { $("serverForm").hidden = !!servers.length; $("serversBox").showModal(); loadServers().catch(e => toast(e.message)); };
+$("serversClose").onclick = () => $("serversBox").close();
+$("serverAdd").onclick = () => editServer();
+$("serverCancel").onclick = () => $("serverForm").hidden = true;
+$("serverForm").onsubmit = async e => {
+  e.preventDefault();
+  const f = e.target, data = Object.fromEntries(new FormData(f));
+  try { openServer((await api("servers", { id: f.dataset.id, ...data })).id); } catch (err) { toast(err.message); }
+};
+
+// ---- admin ----
+const admin = (action, more) => api("admin", { action, ...more });
+let adminTimer, playersKey = "";
+async function drawAdmin() {
+  clearTimeout(adminTimer);
+  if (!$("adminBox").open) return;
+  $("adminOff").hidden = state.admin; $("adminOn").hidden = !state.admin;
+  let list = [], note = "";
+  if (state.admin && !state.running) note = "The server is stopped. Start it to see who is online.";
+  else if (state.admin) {
+    try { list = (await admin("players")).players; note = list.length ? "" : "Nobody is online."; } catch (e) { note = e.message; }
+  }
+  $("adminNote").textContent = note; $("adminNote").hidden = !note;
+  $("showBans").disabled = !state.running; $("banOptions").hidden = !list.length;
+  const key = JSON.stringify(list);
+  if (key !== playersKey) {
+    playersKey = key;
+    $("players").replaceChildren(...list.map(p => el("li", { className: "row" },
+      el("div", { className: "grow" }, el("div", { textContent: p.name }), el("div", { className: "uid", textContent: p.uid })),
+      el("button", { textContent: "Kick", onclick: () => confirm(`Kick ${p.name}? They can join again.`) && punish("kick", p) }),
+      el("button", { className: "danger", textContent: "Ban", onclick: () => {
+        const time = $("banFor").selectedOptions[0].textContent.toLowerCase();
+        if (confirm(`Ban ${p.name} (${time})?`)) punish("ban", p, { seconds: +$("banFor").value, reason: $("banWhy").value });
+      } }))));
+  }
+  clearTimeout(adminTimer); adminTimer = setTimeout(drawAdmin, 5000);
+}
+async function punish(action, p, more) {
+  try { toast(`${p.name}: ${(await admin(action, { uid: p.uid, ...more })).answer}`); } catch (e) { toast(e.message); }
+  drawAdmin();
+}
+async function showBans() {
+  $("showBans").disabled = true;
+  try {
+    const { answer } = await admin("bans");
+    $("bans").replaceChildren(...answer.split("\n").filter(l => l.trim()).map(line => {
+      const uid = line.match(/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/i)?.[0];
+      const li = el("li", { className: "row" }, el("div", { className: "grow uid", textContent: line }));
+      if (uid) li.append(el("button", { textContent: "Unban", onclick: async () => {
+        try { toast((await admin("unban", { uid })).answer); } catch (e) { toast(e.message); }
+        showBans();
+      } }));
+      return li;
+    }));
+  } catch (e) { toast(e.message); }
+  $("showBans").disabled = !state.running;
+}
+$("showBans").onclick = showBans;
+$("admin").onclick = () => { $("adminBox").showModal(); drawAdmin(); };
+$("adminClose").onclick = () => $("adminBox").close();
+$("adminEnable").onclick = async () => {
+  if (edits.size) return toast("Save or discard your mod changes first.");
+  try {
+    await api("admin/enable", {}); await loadConfig(); await poll(); drawAdmin();
+    toast(state.running ? "Turned on. Restart the server to use it." : "Turned on. It works the next time the server starts.");
+  } catch (e) { toast(e.message); }
+};
+
+// ---- mods ----
+const now = m => edits.get(m.modId) || { on: m.on, version: m.version || "" };
+// Versions are compared number by number, so 1.0.10 is newer than 1.0.9.
+function newer(a, b) {
+  const x = a.split(".").map(Number), y = b.split(".").map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+  return false;
+}
+const outdated = m => { const e = now(m), v = latest[m.modId]; return !!(v && e.on && e.version && newer(v, e.version)); };
+function edit(m, change) {
+  const e = { ...now(m), ...change };
+  if (e.on === m.on && (!e.on || e.version === (m.version || ""))) edits.delete(m.modId); else edits.set(m.modId, e);
+  drawSaveBar();
+}
+function drawSaveBar() {
+  $("saveBar").hidden = !edits.size;
+  $("saveText").textContent = `${plural(edits.size, "unsaved change")}`;
+  $("modCount").textContent = `${mods.filter(m => now(m).on).length}/${mods.length}`;
+  const old = mods.filter(outdated).length;
+  $("updateAll").hidden = !old; $("updateAll").textContent = `Update all (${old})`;
+  const off = new Set(mods.filter(m => !now(m).on).map(m => m.name));
+  for (const li of $("mods").children) {
+    const m = li.mod, e = now(m), needed = m.neededBy.filter(n => !off.has(n));
+    li.className = edits.has(m.modId) ? "changed" : "";
+    li.version.disabled = !e.on;
+    if (li.version.value.trim() !== e.version) li.version.value = e.version;
+    li.up.hidden = !outdated(m); li.up.textContent = `Update to ${latest[m.modId]}`;
+    li.note.textContent = !e.on && needed.length
+      ? `Still needed by ${needed.slice(0, 3).join(", ")}${needed.length > 3 ? ` and ${needed.length - 3} more` : ""}` : "";
+  }
+}
+function drawMods() {
+  $("mods").replaceChildren(...mods.map(m => {
+    const e = now(m), id = "m" + m.modId;
+    const box = el("input", { type: "checkbox", className: "switch", id, checked: e.on, onchange: () => edit(m, { on: box.checked }) });
+    box.setAttribute("role", "switch");
+    const version = el("input", { type: "text", value: e.version, placeholder: "newest", title: "Empty means the newest version", oninput: () => edit(m, { version: version.value.trim() }) });
+    version.setAttribute("aria-label", `Version of ${m.name}`);
+    const note = el("div", { className: "warn" });
+    const up = el("button", { className: "small up", onclick: () => { edit(m, { version: latest[m.modId] }); version.focus(); } });
+    return Object.assign(el("li", {}, box, el("div", {}, el("label", { htmlFor: id, textContent: m.name || m.modId }), note), up, version), { mod: m, version, note, up });
+  }));
+  drawSaveBar(); filter();
+}
+function filter() {
+  const q = $("filter").value.toLowerCase();
+  for (const li of $("mods").children) li.hidden = !`${li.mod.name} ${li.mod.modId}`.toLowerCase().includes(q);
+}
+$("filter").oninput = filter;
+$("check").onclick = async () => {
+  $("check").disabled = true; $("check").textContent = "Checking…";
+  try {
+    const r = await api("updates", {});
+    latest = r.latest; drawSaveBar();
+    const old = mods.filter(outdated).length;
+    toast((old ? `${plural(old, "mod")} can be updated.` : "All mods are up to date.") + (r.missing.length ? ` Not found on the Workshop: ${r.missing.join(", ")}.` : ""));
+  } catch (e) { toast(e.message); }
+  $("check").disabled = false; $("check").textContent = "Check for updates";
+};
+$("updateAll").onclick = () => { for (const m of mods.filter(outdated)) edit(m, { version: latest[m.modId] }); toast("Press Save to keep the new versions."); };
+// ---- add mods ----
+let found = [], searched = "", searchPage = 1;
+function drawResults() {
+  const on = new Set(mods.filter(m => m.on).map(m => m.modId));
+  $("results").replaceChildren(...found.map(m => {
+    const have = on.has(m.id), size = m.size > 1e9 ? `${(m.size / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(m.size / 1e6))} MB`;
+    const meta = [m.author && `by ${m.author}`, m.version, size, m.ratings && `${Math.round(m.rating * 100)}% of ${plural(m.ratings, "rating")}`].filter(Boolean).join(" · ");
+    return el("li", { className: "row" },
+      el("div", { className: "grow" }, el("a", { textContent: m.name, href: `https://reforger.armaplatform.com/workshop/${m.id}`, target: "_blank", rel: "noreferrer" }),
+        el("div", { className: "uid", textContent: meta }), el("div", { className: "dim", textContent: m.summary })),
+      el("button", { textContent: have ? "Added" : "Add", disabled: have, onclick: e => addMod(m, e.target) }));
+  }));
+}
+async function searchMods(page) {
+  $("searchGo").disabled = $("more").disabled = true; $("searchNote").textContent = "Searching…";
+  try {
+    const r = await api(`search?q=${encodeURIComponent(searched)}&page=${page}`);
+    const known = new Set(page > 1 ? found.map(m => m.id) : []);
+    found = [...(page > 1 ? found : []), ...r.mods.filter(m => !known.has(m.id))]; searchPage = page;
+    $("searchNote").textContent = r.count ? `${plural(r.count, "mod")} found` : "No mods found. Try fewer or other words.";
+    $("more").hidden = !r.mods.length || found.length >= r.count;
+    drawResults();
+  } catch (e) { $("searchNote").textContent = e.message; }
+  $("searchGo").disabled = $("more").disabled = false;
+}
+async function addMod(m, button) {
+  if (edits.size) return toast("Save or discard your other mod changes first.");
+  button.disabled = true; button.textContent = "Adding…";
+  try {
+    const { added } = await api("mods/add", { rev, id: m.id }), extra = added.length - 1;
+    await loadConfig(); poll();
+    toast(`Added ${m.name}${extra ? ` and ${plural(extra, "mod")} it needs: ${added.slice(0, -1).join(", ")}` : ""}.${state.running ? " Restart the server to use it." : ""}`);
+  } catch (e) { toast(e.message); }
+  drawResults();
+}
+$("addMods").onclick = () => { $("addBox").showModal(); drawResults(); $("query").focus(); };
+$("addClose").onclick = () => $("addBox").close();
+$("searchForm").onsubmit = e => { e.preventDefault(); searched = $("query").value.trim(); if (searched) searchMods(1); };
+$("more").onclick = () => searchMods(searchPage + 1);
+
+$("discard").onclick = () => { edits.clear(); drawMods(); };
+$("save").onclick = async () => {
+  $("save").disabled = true;
+  try {
+    await api("mods", { rev, changes: [...edits].map(([modId, e]) => ({ modId, ...e })) });
+    toast(state.running ? "Saved. Restart the server to use it." : "Saved.");
+    await loadConfig(); poll();
+  } catch (e) { toast(e.message); }
+  $("save").disabled = false;
+};
+
+// ---- backups ----
+function describe(c) {
+  if (!c) return "Not a valid server config";
+  const some = (list, word) => list.length && `${word} ${list.length > 3 ? plural(list.length, "mod") : list.join(", ")}`;
+  const parts = [some(c.on, "turns on"), some(c.off, "turns off"), c.versions && `changes ${plural(c.versions, "mod version")}`, c.settings && "changes server settings"].filter(Boolean);
+  return parts.length ? "Restoring " + parts.join(", ") : "Same as the current config";
+}
+const same = c => !c || !(c.on.length || c.off.length || c.versions || c.settings);
+async function restore(name) {
+  if (edits.size && !confirm("Your unsaved mod changes will be lost. Continue?")) return;
+  try {
+    await api("restore", { name, rev: backupRev });
+    toast(state.running ? "Restored. Restart the server to use it." : "Restored."); await loadConfig(); poll();
+  } catch (e) { toast(e.message); }
+}
+function drawBackups() {
+  $("backups").replaceChildren(...backups.map(b => el("li", { className: "row" },
+    el("div", { className: "grow" }, el("div", { textContent: new Date(b.time * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) }),
+      el("div", { className: "dim", textContent: `${describe(b.changes)} · ${b.name.replace("config.json.bak-", "")}` })),
+    el("button", { textContent: "Restore", disabled: same(b.changes), onclick: () => confirm(`${describe(b.changes)}. Continue?`) && restore(b.name) }))));
+  if (!backups.length) $("backups").append(el("li", { className: "dim", textContent: "None yet. One is made each time you save." }));
+  $("undo").disabled = !backups[0]?.name.includes(".bak-panel-") || same(backups[0].changes);
+}
+$("undo").onclick = () => restore(backups[0].name);
+async function loadConfig() {
+  const [m, b] = await Promise.all([api("mods"), api("backups")]);
+  mods = m.mods; rev = m.rev; backups = b.backups; backupRev = b.rev; edits.clear();
+  drawMods(); drawBackups();
+}
+
+// ---- log ----
+const runName = r => { const [d, t] = r.replace("logs_", "").split("_"); return `${d} ${(t || "").replaceAll("-", ":")}`; };
+async function loadLog() {
+  const newest = $("run").selectedIndex <= 0;
+  const log = await api("log" + (newest ? "" : "?run=" + $("run").value));
+  const key = JSON.stringify(log) + state.running;
+  if (key === lastLog) return;
+  lastLog = key;
+  if (!log.run) { $("errSummary").textContent = "No logs yet. Start the server once."; $("usualBox").hidden = $("tailBox").hidden = true; return; }
+  $("usualBox").hidden = $("tailBox").hidden = false;
+  $("run").replaceChildren(...log.runs.map((r, i) => el("option", { value: r, textContent: i ? runName(r) : `Latest: ${runName(r)}`, selected: r === log.run })));
+  const item = e => el("li", { className: "err", textContent: (e.count > 1 ? `${e.count}× ` : "") + e.text });
+  const fresh = log.errors.filter(e => e.new), usual = log.errors.filter(e => !e.new);
+  $("newErrors").replaceChildren(...fresh.map(item));
+  $("usualErrors").replaceChildren(...usual.map(item));
+  $("errSummary").textContent = !log.compared ? "No earlier run to compare with, so every error is shown."
+    : fresh.length ? `${plural(fresh.length, "error")} not seen in the ${plural(log.compared, "run")} before this one`
+    : "Nothing new compared with earlier runs.";
+  $("usualTitle").textContent = `${plural(usual.length, "usual error")}, also in earlier runs`;
+  const pre = $("tail"), atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
+  pre.textContent = log.tail; if (atEnd) pre.scrollTop = pre.scrollHeight;
+  $("crash").hidden = !log.crash || (newest && state.running);
+  $("crash").querySelector("h2").textContent = newest ? "The last run crashed" : "This run crashed";
+  $("crashText").textContent = log.crash;
+}
+$("run").onchange = () => loadLog().catch(e => toast(e.message));
+
+addEventListener("beforeunload", e => edits.size && e.preventDefault());
+$("quit").onclick = async () => {
+  if (!confirm("Quit Commander? Running servers stay on.")) return;
+  try { await api("quit", {}); document.querySelector(".app").replaceChildren(el("p", { textContent: "Commander is closed. You can close this tab." })); clearTimeout(pollTimer); } catch (e) { toast(e.message); }
+};
+
+// ---- panel updates ----
+async function checkPanel() {
+  const { update } = await api("update").catch(() => ({}));
+  const later = JSON.parse(localStorage.updateLater || "{}");
+  if (!update || document.querySelector("dialog[open]") || later.version === update.version && Date.now() < later.until) return;
+  $("updateText").textContent = `Commander ${update.version} is ready. Updating takes a few seconds, and running servers stay on.`;
+  $("updateNotes").textContent = update.notes; $("updateNotes").hidden = !update.notes;
+  $("updateNow").onclick = async () => {
+    if (edits.size) return toast("Close this and save your mod changes first.");
+    $("updateNow").disabled = $("updateLater").disabled = true; $("updateNow").textContent = "Installing…";
+    try {
+      const { version } = await api("update", {});
+      for (let i = 0; i < 100; i++) {
+        await new Promise(done => setTimeout(done, 700));
+        if ((await api("update").catch(() => ({}))).current === version) return location.reload();
+      }
+      throw new Error("Commander didn't come back. Open it again from the app launcher or Start menu.");
+    } catch (e) { toast(e.message); }
+    $("updateNow").disabled = $("updateLater").disabled = false; $("updateNow").textContent = "Update now";
+  };
+  $("updateLater").onclick = () => { localStorage.updateLater = JSON.stringify({ version: update.version, until: Date.now() + 864e5 }); $("updateBox").close(); };
+  $("updateBox").showModal();
+}
+checkPanel(); setInterval(checkPanel, 36e5);
+
+(async function begin() {
+  try {
+    await loadServers();
+    if (!servers.length) {
+      $("status").textContent = "No server yet"; $("admin").hidden = true;
+      $("serversBox").showModal(); return editServer();
+    }
+    if (!servers.some(s => s.id === server)) server = localStorage.server = servers[0].id;
+  } catch (e) { $("status").textContent = e.message; return; }
+  loadConfig().catch(e => toast(e.message));
+  (async function loop() { if (!document.hidden) await poll(); pollTimer = setTimeout(loop, 3000); })();
+})();
+</script>
+</body>
+</html>

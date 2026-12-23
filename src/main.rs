@@ -1,0 +1,1572 @@
+//! Commander: local control panel for Arma Reforger dedicated servers.
+// No console window on Windows.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::io::{Read, Write};
+use std::net::UdpSocket;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{env, fs, thread};
+use sysinfo::{Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use tiny_http::{Header, Method, Request, Response, Server};
+
+const DEFAULT_PORT: u16 = 8791;
+const FIRST_RCON_PORT: u64 = 19999;
+const VERSION: &str = match option_env!("COMMANDER_TEST_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+const REPO: &str = "GhostfazeRel/commander";
+// tests/e2e.py builds with a pretend GitHub. Normal builds have no way to change these.
+const TEST_GITHUB: Option<&str> = option_env!("COMMANDER_TEST_GITHUB");
+const GITHUB_API: &str = match TEST_GITHUB {
+    Some(url) => url,
+    None => "https://api.github.com",
+};
+const GITHUB: &str = match TEST_GITHUB {
+    Some(url) => url,
+    None => "https://github.com",
+};
+const WORKSHOP: &str = "https://reforger.armaplatform.com/workshop";
+const PAGE: &str = include_str!("index.html");
+const SERVER: &str = "ArmaReforgerServer";
+
+type Res<T> = Result<T, (u16, String)>;
+
+fn bad<T>(msg: impl Into<String>) -> Res<T> {
+    Err((400, msg.into()))
+}
+
+fn fail(what: &str) -> impl Fn(std::io::Error) -> (u16, String) + '_ {
+    move |e| (500, format!("{what}: {e}"))
+}
+
+/// One server on this machine.
+struct Panel {
+    /// Folder with the server program.
+    dir: PathBuf,
+    config: PathBuf,
+    profile: PathBuf,
+    /// Extra start options, split at spaces.
+    args: String,
+    /// Held while the config is written or the server is started or restarted.
+    lock: Mutex<()>,
+    rcon: Mutex<Option<Rcon>>,
+}
+
+/// A logged-in remote admin session (BattlEye RCON protocol over UDP).
+struct Rcon {
+    socket: UdpSocket,
+    seq: u8,
+    pid: u32,
+    used: Instant,
+}
+
+struct Proc {
+    pid: u32,
+    /// Unix time, in whole seconds.
+    started: f64,
+    memory: u64,
+}
+
+// ---------- system ----------
+
+/// A command that doesn't flash a console window on Windows.
+fn tool(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(program);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
+    c
+}
+
+fn server_program(dir: &Path) -> PathBuf {
+    dir.join(format!("{SERVER}{}", env::consts::EXE_SUFFIX))
+}
+
+fn processes() -> System {
+    let mut s = System::new().expect("this system can list processes");
+    let what = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).with_cwd(UpdateKind::Always).with_memory().without_tasks();
+    s.refresh_processes_specifics(ProcessesToUpdate::All, true, what);
+    s
+}
+
+/// The same as Ctrl+C in the server's window, so it can shut down properly.
+#[cfg(unix)]
+fn ask_to_stop(p: &Process) -> bool {
+    p.kill_with(sysinfo::Signal::Interrupt) == Some(true)
+}
+
+/// Windows can only send Ctrl+C from inside the same console, so a short-lived copy of Commander joins it.
+#[cfg(windows)]
+fn ask_to_stop(p: &Process) -> bool {
+    let pid = p.pid().to_string();
+    let ok = |mut c: Command| c.stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    let mut ctrl_c = tool(env::current_exe().unwrap_or_default());
+    ctrl_c.args(["--ctrl-c", &pid]);
+    let mut close = tool("taskkill"); // without /F this asks the server's window to close
+    close.args(["/PID", &pid]);
+    ok(ctrl_c) || ok(close)
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn FreeConsole() -> i32;
+    fn AttachConsole(pid: u32) -> i32;
+    fn SetConsoleCtrlHandler(handler: *const u8, add: i32) -> i32;
+    fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+}
+
+#[cfg(windows)]
+fn send_ctrl_c(pid: u32) -> bool {
+    // SAFETY: plain Win32 calls without pointers to our memory. The null handler makes this process ignore Ctrl+C.
+    let sent = unsafe {
+        FreeConsole();
+        AttachConsole(pid) != 0 && SetConsoleCtrlHandler(std::ptr::null(), 1) != 0 && GenerateConsoleCtrlEvent(0, 0) != 0
+    };
+    thread::sleep(Duration::from_millis(200)); // the event is delivered in the background
+    sent
+}
+
+fn open_browser(url: &str) {
+    let mut c = if cfg!(windows) { tool("rundll32") } else { tool("xdg-open") };
+    if cfg!(windows) {
+        c.arg("url.dll,FileProtocolHandler");
+    }
+    let _ = c.arg(url).spawn();
+}
+
+/// 20261223-211715, in UTC.
+fn stamp(unix: u64) -> String {
+    let (days, secs) = ((unix / 86400) as i64, unix % 86400);
+    // Days to date: http://howardhinnant.github.io/date_algorithms.html#civil_from_days
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}{month:02}{day:02}-{:02}{:02}{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
+// ---------- config ----------
+
+fn mods(config: &Value) -> &[Value] {
+    config["game"]["mods"].as_array().map_or(&[], |a| a)
+}
+
+fn mod_id(m: &Value) -> &str {
+    m["modId"].as_str().unwrap_or("")
+}
+
+fn mod_name(m: &Value) -> Value {
+    json!(m["name"].as_str().unwrap_or(mod_id(m)))
+}
+
+fn ids(config: &Value) -> HashSet<&str> {
+    mods(config).iter().map(mod_id).collect()
+}
+
+fn hash(text: &str) -> String {
+    let mut h = DefaultHasher::new();
+    text.hash(&mut h);
+    format!("{:x}", h.finish())
+}
+
+fn epoch(t: SystemTime) -> f64 {
+    t.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+fn mtime(p: &Path) -> f64 {
+    fs::metadata(p).and_then(|m| m.modified()).map_or(0.0, epoch)
+}
+
+fn to_text(v: &Value) -> String {
+    let mut out = Vec::new();
+    let fmt = serde_json::ser::PrettyFormatter::with_indent(b"    ");
+    let mut ser = serde_json::Serializer::with_formatter(&mut out, fmt);
+    serde::Serialize::serialize(v, &mut ser).expect("JSON values always serialize");
+    String::from_utf8(out).expect("JSON is UTF-8")
+}
+
+/// Write next to the target, then rename, so a crash never leaves half a file.
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let mut f = fs::File::create(&tmp)?;
+    if let Ok(meta) = fs::metadata(path) {
+        f.set_permissions(meta.permissions())?;
+    }
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(tmp, path)
+}
+
+/// What restoring `target` would change compared with `now`.
+fn diff(now: &Value, target: &Value) -> Value {
+    let names = |from: &Value, not_in: &Value| -> Vec<Value> {
+        let skip = ids(not_in);
+        mods(from).iter().filter(|m| !skip.contains(mod_id(m))).map(mod_name).collect()
+    };
+    let versions: HashMap<_, _> = mods(now).iter().map(|m| (mod_id(m), &m["version"])).collect();
+    let changed = mods(target)
+        .iter()
+        .filter(|m| versions.get(mod_id(m)).is_some_and(|v| **v != m["version"]))
+        .count();
+    let settings = |c: &Value| {
+        let mut c = c.clone();
+        if let Some(game) = c["game"].as_object_mut() {
+            game.shift_remove("mods");
+        }
+        c
+    };
+    json!({
+        "on": names(target, now),
+        "off": names(now, target),
+        "versions": changed,
+        "settings": settings(now) != settings(target),
+    })
+}
+
+/// Absolute path from what a person typed; "~/" is their home folder.
+fn typed_path(v: &Value) -> Option<PathBuf> {
+    let text = v.as_str()?.trim().trim_matches('"'); // Windows' "Copy as path" adds quotes
+    let path = match text.strip_prefix("~/") {
+        Some(rest) => home().join(rest),
+        None => PathBuf::from(text),
+    };
+    path.is_absolute().then(|| path.components().collect())
+}
+
+fn home() -> PathBuf {
+    env::home_dir().expect("there is a home folder")
+}
+
+impl Panel {
+    /// Check a server entry. Empty config and profile mean config.json and profile in the server folder.
+    fn new(v: &Value) -> Res<Panel> {
+        let or = |key: &str, default: PathBuf| match v[key].as_str().map_or("", str::trim) {
+            "" => Ok(default),
+            _ => typed_path(&v[key]).ok_or((400, format!("The {key} path must be a full path."))),
+        };
+        let Some(dir) = typed_path(&v["dir"]) else { return bad("The server folder must be a full path.") };
+        let config = or("config", dir.join("config.json"))?;
+        let profile = or("profile", dir.join("profile"))?;
+        let args = v["args"].as_str().unwrap_or("-maxFPS 60").trim().to_string();
+        if args.split_whitespace().any(|a| ["-config", "-profile"].contains(&a)) {
+            return bad("Set the config and profile in their own fields, not in the start options.");
+        }
+        Ok(Panel { dir, config, profile, args, lock: Mutex::new(()), rcon: Mutex::new(None) })
+    }
+
+    fn check_files(&self) -> Res<()> {
+        if !server_program(&self.dir).is_file() {
+            return bad(format!("There is no {SERVER} in {}.", self.dir.display()));
+        }
+        if !self.config.is_file() {
+            return bad(format!("There is no config file at {}.", self.config.display()));
+        }
+        match self.read_config()?.0["game"].is_object() {
+            true => Ok(()),
+            false => bad(format!("{} is not a Reforger server config: it has no \"game\" part.", self.config.display())),
+        }
+    }
+
+    /// Two entries with the same config are the same server.
+    fn id(&self) -> String {
+        hash(&self.config.to_string_lossy())
+    }
+
+    fn entry(&self) -> Value {
+        json!({"dir": self.dir, "config": self.config, "profile": self.profile, "args": self.args})
+    }
+
+    fn config_name(&self) -> String {
+        self.config.file_name().unwrap_or_default().to_string_lossy().into_owned()
+    }
+
+    /// Mods that left the config, so they can be turned back on in the same place.
+    fn off_path(&self) -> PathBuf {
+        let name = self.config_name();
+        self.config.with_file_name(if name == "config.json" { "panel-mods-off.json".into() } else { format!("panel-mods-off-{name}") })
+    }
+
+    fn backup_prefix(&self) -> String {
+        format!("{}.bak-", self.config_name())
+    }
+
+    fn read_config(&self) -> Res<(Value, String)> {
+        let text = fs::read_to_string(&self.config).map_err(fail("Can't read the server config"))?;
+        match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+            Ok(v) => Ok((v, hash(&text))),
+            Err(e) => Err((500, format!("{} is not valid JSON (line {})", self.config_name(), e.line()))),
+        }
+    }
+
+    fn off_mods(&self) -> Res<Vec<Value>> {
+        let path = self.off_path();
+        if !path.exists() {
+            return Ok(vec![]);
+        }
+        let text = fs::read_to_string(&path).map_err(fail("Can't read the list of turned-off mods"))?;
+        serde_json::from_str(&text).map_err(|_| (500, format!("{} is not valid JSON", path.display())))
+    }
+
+    /// Back up the config, remember mods that are about to leave it, then replace it.
+    fn save_config(&self, old: &Value, new: &Value) -> Res<()> {
+        if old == new {
+            return bad("Nothing to change.");
+        }
+        let keep = ids(new);
+        let mut off = self.off_mods()?;
+        for (i, m) in mods(old).iter().enumerate().filter(|(_, m)| !keep.contains(mod_id(m))) {
+            off.retain(|o| mod_id(&o["mod"]) != mod_id(m));
+            let next: Vec<_> = mods(old)[i + 1..].iter().map(mod_id).collect();
+            off.push(json!({"mod": m, "next": next}));
+        }
+        let stem = format!("{}panel-{}", self.backup_prefix(), stamp(epoch(SystemTime::now()) as u64));
+        let mut backup = self.config.with_file_name(&stem);
+        let mut n = 2;
+        while backup.exists() {
+            backup = self.config.with_file_name(format!("{stem}-{n}"));
+            n += 1;
+        }
+        // Windows copies the old file's date too, but the list needs the time of the backup.
+        let copy = |to: &Path| {
+            fs::copy(&self.config, to)?;
+            fs::File::options().write(true).open(to)?.set_modified(SystemTime::now())
+        };
+        copy(&backup).map_err(fail("Can't make a backup, so nothing was changed"))?;
+        write_atomic(&self.off_path(), &to_text(&json!(off))).map_err(fail("Can't save the turned-off mods"))?;
+        write_atomic(&self.config, &to_text(new)).map_err(fail("Can't write the server config"))
+    }
+
+    fn check_rev(&self, body: &Value) -> Res<Value> {
+        let (config, rev) = self.read_config()?;
+        if body["rev"].as_str() != Some(&rev) {
+            return Err((409, "The server config changed since this page loaded it. Reload and try again.".into()));
+        }
+        Ok(config)
+    }
+
+    fn list_mods(&self) -> Res<Value> {
+        let (config, rev) = self.read_config()?;
+        let active = ids(&config);
+        let deps = self.dependencies();
+        let names: HashMap<_, _> = mods(&config).iter().map(|m| (mod_id(m), mod_name(m))).collect();
+        let row = |m: &Value, on: bool| {
+            let needed: Vec<_> = deps
+                .iter()
+                .filter(|(_, needs)| needs.contains(mod_id(m)))
+                .filter_map(|(id, _)| names.get(id.as_str()))
+                .collect();
+            json!({"modId": mod_id(m), "name": mod_name(m), "version": m["version"], "on": on, "neededBy": needed})
+        };
+        let off = self.off_mods()?;
+        let rows: Vec<_> = mods(&config)
+            .iter()
+            .map(|m| row(m, true))
+            .chain(off.iter().map(|o| &o["mod"]).filter(|m| !active.contains(mod_id(m))).map(|m| row(m, false)))
+            .collect();
+        Ok(json!({"rev": rev, "mods": rows}))
+    }
+
+    /// Mod id -> ids it depends on, read from the downloaded mods.
+    fn dependencies(&self) -> BTreeMap<String, HashSet<String>> {
+        let mut out = BTreeMap::new();
+        for dir in fs::read_dir(self.profile.join("addons")).into_iter().flatten().flatten() {
+            let name = dir.file_name().to_string_lossy().into_owned();
+            let Some((_, id)) = name.rsplit_once('_') else { continue };
+            for f in fs::read_dir(dir.path()).into_iter().flatten().flatten() {
+                if f.path().extension().is_some_and(|e| e == "gproj") {
+                    let text = fs::read(f.path()).unwrap_or_default();
+                    out.insert(id.to_string(), parse_dependencies(&String::from_utf8_lossy(&text)));
+                }
+            }
+        }
+        out
+    }
+
+    fn change_mods(&self, body: &Value) -> Res<Value> {
+        let _guard = self.lock.lock().unwrap();
+        let old = self.check_rev(body)?;
+        let off = self.off_mods()?;
+        let mut new = old.clone();
+        let Some(list) = new["game"]["mods"].as_array_mut() else { return bad("The server config has no mod list.") };
+        for c in body["changes"].as_array().map_or(&[][..], |a| a) {
+            let (Some(id), Some(on)) = (c["modId"].as_str(), c["on"].as_bool()) else { return bad("Bad change.") };
+            let version = c["version"].as_str().unwrap_or("").trim();
+            if !valid_version(version) {
+                return bad(format!("\"{version}\" is not a version. Use numbers and dots, or leave it empty for the newest."));
+            }
+            let mut at = list.iter().position(|m| mod_id(m) == id);
+            if !on {
+                if let Some(i) = at {
+                    list.remove(i);
+                }
+                continue;
+            }
+            if at.is_none() {
+                let Some(o) = off.iter().find(|o| mod_id(&o["mod"]) == id) else { return bad("Unknown mod.") };
+                let next = o["next"].as_array().map_or(&[][..], |a| a);
+                let i = next
+                    .iter()
+                    .find_map(|n| list.iter().position(|m| m["modId"] == *n))
+                    .unwrap_or(list.len());
+                list.insert(i, o["mod"].clone());
+                at = Some(i);
+            }
+            let Some(m) = at.and_then(|i| list[i].as_object_mut()) else { return bad("Bad mod entry.") };
+            if version.is_empty() {
+                m.shift_remove("version");
+            } else {
+                m.insert("version".into(), json!(version));
+            }
+        }
+        self.save_config(&old, &new)?;
+        Ok(json!({"ok": true}))
+    }
+
+    /// Add a Workshop mod and the mods it needs, all at once.
+    fn add_mod(&self, body: &Value) -> Res<Value> {
+        let Some(id) = body["id"].as_str().filter(|id| valid_id(id)) else { return bad("Bad mod ID.") };
+        let page = workshop(&[format!("{WORKSHOP}/{id}")]).pop().unwrap_or_default();
+        let Some((id, version)) = newest(&page) else {
+            return Err((502, "Couldn't get that mod from the Arma Workshop. Try again later.".into()));
+        };
+        let mut wanted = vec![];
+        needed_mods(&page["asset"]["dependencies"], &mut wanted);
+        wanted.push(json!({"modId": id, "name": page["asset"]["name"], "version": version}));
+
+        let _guard = self.lock.lock().unwrap();
+        let old = self.check_rev(body)?;
+        let present = ids(&old);
+        if present.contains(id.as_str()) {
+            return bad("That mod is already on.");
+        }
+        wanted.retain(|m| !present.contains(mod_id(m)));
+        let added: Vec<_> = wanted.iter().map(mod_name).collect();
+        let mut new = old.clone();
+        if new["game"]["mods"].is_null() {
+            new["game"]["mods"] = json!([]);
+        }
+        let Some(list) = new["game"]["mods"].as_array_mut() else { return bad("The server config has no mod list.") };
+        list.extend(wanted);
+        self.save_config(&old, &new)?;
+        Ok(json!({"added": added}))
+    }
+
+    /// Newest Workshop version of every mod that has a fixed version.
+    fn updates(&self) -> Res<Value> {
+        let list = self.list_mods()?;
+        let wanted: Vec<&str> = list["mods"]
+            .as_array()
+            .map_or(&[][..], |a| a)
+            .iter()
+            .filter(|m| m["version"].is_string())
+            .map(mod_id)
+            .filter(|id| valid_id(id))
+            .collect();
+        let latest: BTreeMap<String, String> = thread::scope(|s| {
+            let jobs: Vec<_> = wanted.chunks(wanted.len().div_ceil(6).max(1))
+                .map(|ids| s.spawn(|| workshop(&ids.iter().map(|id| format!("{WORKSHOP}/{id}")).collect::<Vec<_>>())))
+                .collect();
+            jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).filter_map(|page| newest(&page)).collect()
+        });
+        if latest.is_empty() && !wanted.is_empty() {
+            return Err((502, "Couldn't get versions from the Arma Workshop. Try again later.".into()));
+        }
+        let missing: Vec<_> = list["mods"]
+            .as_array()
+            .map_or(&[][..], |a| a)
+            .iter()
+            .filter(|m| m["version"].is_string() && !latest.contains_key(mod_id(m)))
+            .map(|m| &m["name"])
+            .collect();
+        Ok(json!({"latest": latest, "missing": missing}))
+    }
+
+    /// Backup files, newest first.
+    fn backup_files(&self) -> Vec<(String, f64)> {
+        let prefix = self.backup_prefix();
+        let mut out: Vec<_> = fs::read_dir(self.config.with_file_name(""))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|f| (f.file_name().to_string_lossy().into_owned(), mtime(&f.path())))
+            .filter(|(name, _)| name.starts_with(&prefix))
+            .collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        out
+    }
+
+    fn read_backup(&self, name: &str) -> Option<Value> {
+        let v: Value = serde_json::from_str(&fs::read_to_string(self.config.with_file_name(name)).ok()?).ok()?;
+        v["game"].is_object().then_some(v)
+    }
+
+    fn list_backups(&self) -> Res<Value> {
+        let (config, rev) = self.read_config()?;
+        let list: Vec<_> = self
+            .backup_files()
+            .into_iter()
+            .map(|(name, time)| {
+                let changes = self.read_backup(&name).map(|b| diff(&config, &b));
+                json!({"name": name, "time": time, "changes": changes})
+            })
+            .collect();
+        Ok(json!({"rev": rev, "backups": list}))
+    }
+
+    fn restore(&self, body: &Value) -> Res<Value> {
+        let _guard = self.lock.lock().unwrap();
+        let old = self.check_rev(body)?;
+        let name = body["name"].as_str().unwrap_or("");
+        // Only names we listed ourselves, so a path can't escape the folder.
+        if !self.backup_files().iter().any(|(n, _)| n == name) {
+            return bad("No such backup.");
+        }
+        let Some(new) = self.read_backup(name) else { return bad("That backup is not a valid server config.") };
+        self.save_config(&old, &new)?;
+        Ok(json!({"ok": true}))
+    }
+
+    // ---------- process ----------
+
+    /// A running server that uses our config. Matching the config keeps apart servers that share one folder.
+    fn find_in<'a>(&self, all: &'a System) -> Option<&'a Process> {
+        let config = fs::canonicalize(&self.config).ok()?;
+        all.processes().values().find(|p| {
+            let args = p.cmd();
+            let name = args.first().and_then(|a| Path::new(a).file_name());
+            if !name.is_some_and(|n| n.to_string_lossy().starts_with(SERVER)) {
+                return false;
+            }
+            // The path may be relative to the folder it was started in, which other users' processes don't reveal.
+            let cwd = p.cwd().unwrap_or(&self.dir);
+            let used = args.iter().position(|a| a.eq_ignore_ascii_case("-config")).and_then(|i| args.get(i + 1));
+            used.is_some_and(|u| fs::canonicalize(cwd.join(u)).is_ok_and(|u| u == config))
+        })
+    }
+
+    fn find(&self) -> Option<Proc> {
+        let all = processes();
+        self.find_in(&all).map(|p| Proc { pid: p.pid().as_u32(), started: p.start_time() as f64, memory: p.memory() })
+    }
+
+    fn start(&self) -> Res<Value> {
+        let _guard = self.lock.lock().unwrap();
+        self.spawn()
+    }
+
+    fn spawn(&self) -> Res<Value> {
+        if self.find().is_some() {
+            return Err((409, "The server is already running.".into()));
+        }
+        self.read_config()?;
+        let mut command = tool(server_program(&self.dir));
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0); // closing Commander must not stop the server
+        let mut child = command
+            .arg("-config")
+            .arg(&self.config)
+            .arg("-profile")
+            .arg(&self.profile)
+            .args(self.args.split_whitespace())
+            .current_dir(&self.dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(fail("Can't start the server"))?;
+        thread::spawn(move || child.wait());
+        Ok(json!({"ok": true}))
+    }
+
+    fn stop(&self, force: bool) -> Res<Value> {
+        let all = processes();
+        let Some(p) = self.find_in(&all) else { return Err((409, "The server is not running.".into())) };
+        match if force { p.kill() } else { ask_to_stop(p) } {
+            true => Ok(json!({"ok": true})),
+            false => Err((500, "Couldn't stop the server. It may belong to another user.".into())),
+        }
+    }
+
+    fn restart(&self) -> Res<Value> {
+        let _guard = self.lock.lock().unwrap();
+        self.stop(false)?;
+        let begin = Instant::now();
+        while self.find().is_some() {
+            if begin.elapsed() > Duration::from_secs(60) {
+                return Err((500, "The server didn't stop within 60 seconds, so it wasn't restarted.".into()));
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        self.spawn()
+    }
+
+    fn state(&self) -> Res<Value> {
+        let (config, _) = self.read_config()?;
+        let game = &config["game"];
+        let mut out = json!({
+            "name": game["name"], "scenario": game["scenarioId"], "maxPlayers": game["maxPlayers"],
+            "port": config["bindPort"].as_u64().unwrap_or(2001), "running": false, "admin": config["rcon"]["password"].is_string(),
+        });
+        if let Some(p) = self.find() {
+            // Skip the previous run's log while the new one doesn't exist yet.
+            let log = self.runs().first().map(|r| self.log_path(r)).filter(|l| mtime(l) >= p.started);
+            out["running"] = json!(true);
+            out["uptime"] = json!((epoch(SystemTime::now()) - p.started).max(0.0));
+            out["memoryMb"] = json!(p.memory >> 20);
+            out["players"] = json!(log.map(|l| players(&read_lossy(&l))).unwrap_or_default());
+            out["needsRestart"] = json!(mtime(&self.config) > p.started + 1.0);
+        }
+        Ok(out)
+    }
+
+    // ---------- admin ----------
+
+    /// Add a remote admin block that only this PC can reach.
+    fn enable_admin(&self, port: u64) -> Res<Value> {
+        let _guard = self.lock.lock().unwrap();
+        let (old, _) = self.read_config()?;
+        if old.get("rcon").is_some() {
+            return bad("Admin controls are already on.");
+        }
+        let mut raw = [0u8; 16];
+        getrandom::fill(&mut raw).map_err(|e| (500, format!("Can't make a password: {e}")))?;
+        let password: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let mut new = old.clone();
+        new["rcon"] = json!({"address": "127.0.0.1", "port": port, "password": password, "permission": "admin", "maxClients": 4});
+        self.save_config(&old, &new)?;
+        Ok(json!({"ok": true}))
+    }
+
+    /// Run one admin command and return the server's answer.
+    fn command(&self, cmd: &str) -> Res<String> {
+        let Some(p) = self.find() else { return Err((409, "The server is not running.".into())) };
+        let (config, _) = self.read_config()?;
+        let c = &config["rcon"];
+        let Some(password) = c["password"].as_str() else { return Err((409, "Admin controls are off.".into())) };
+        let (host, port) = (c["address"].as_str().unwrap_or("127.0.0.1"), c["port"].as_u64().unwrap_or(FIRST_RCON_PORT));
+        let host = if host == "0.0.0.0" { "127.0.0.1" } else { host };
+        let mut slot = self.rcon.lock().unwrap();
+        // The server forgets quiet clients after about 45 seconds. Reuse the session until then, because it allows few.
+        let mut session = match slot.take().filter(|r| r.pid == p.pid && r.used.elapsed() < Duration::from_secs(20)) {
+            Some(r) => r,
+            None => Rcon::login(&format!("{host}:{port}"), password, p.pid)?,
+        };
+        let answer = session.run(cmd)?;
+        *slot = Some(session);
+        Ok(answer)
+    }
+
+    fn online(&self) -> Res<Vec<(u32, String, String)>> {
+        Ok(parse_players(&self.command("players")?))
+    }
+
+    fn admin(&self, body: &Value) -> Res<Value> {
+        let uid = body["uid"].as_str().unwrap_or("");
+        let uid_ok = uid.len() == 36 && uid.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+        let answer = match body["action"].as_str().unwrap_or("") {
+            "players" => {
+                let list: Vec<_> = self.online()?.into_iter().map(|(_, uid, name)| json!({"uid": uid, "name": name})).collect();
+                return Ok(json!({"players": list}));
+            }
+            "bans" => self.command("ban list")?,
+            _ if !uid_ok => return bad("Bad player ID."),
+            "kick" => {
+                // Player numbers get reused, so look the number up right before the kick.
+                let Some((number, ..)) = self.online()?.into_iter().find(|p| p.1 == uid) else {
+                    return bad("That player already left.");
+                };
+                self.command(&format!("kick {number}"))?
+            }
+            "ban" => {
+                let Some(seconds) = body["seconds"].as_u64() else { return bad("Bad ban length.") };
+                let reason: String = body["reason"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(100).collect();
+                self.command(format!("ban create {uid} {seconds} {reason}").trim_end())?
+            }
+            "unban" => self.command(&format!("ban remove {uid}"))?,
+            _ => return bad("Unknown action."),
+        };
+        Ok(json!({"answer": answer}))
+    }
+
+    // ---------- logs ----------
+
+    /// Log folders, newest first (their names sort by date).
+    fn runs(&self) -> Vec<String> {
+        let mut out: Vec<_> = fs::read_dir(self.profile.join("logs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|f| f.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("logs_"))
+            .collect();
+        out.sort_unstable_by(|a, b| b.cmp(a));
+        out
+    }
+
+    fn log_path(&self, run: &str) -> PathBuf {
+        self.profile.join("logs").join(run).join("console.log")
+    }
+
+    fn log(&self, wanted: &str) -> Res<Value> {
+        let runs = self.runs();
+        let i = if wanted.is_empty() { Some(0) } else { runs.iter().position(|r| r == wanted) };
+        let Some(run) = i.and_then(|i| runs.get(i)) else {
+            return if wanted.is_empty() { Ok(json!({"runs": []})) } else { bad("No such log.") };
+        };
+        // shortcut: reads whole logs each time, read only the new part if one session's log passes ~50 MB
+        let text = read_lossy(&self.log_path(run));
+        let older: Vec<_> = runs.iter().skip(i.unwrap_or(0) + 1).take(5).collect();
+        let usual: HashSet<String> = older.iter().flat_map(|r| errors(&read_lossy(&self.log_path(r)))).map(|e| e.0).collect();
+        let list: Vec<_> = errors(&text)
+            .into_iter()
+            .map(|(text, count)| json!({"new": !usual.contains(&text), "text": text, "count": count}))
+            .collect();
+        let lines: Vec<_> = text.lines().collect();
+        Ok(json!({
+            "runs": runs, "run": run, "compared": older.len(), "errors": list,
+            "crash": crash_cause(&read_lossy(&self.log_path(run).with_file_name("crash.log"))),
+            "tail": lines[lines.len().saturating_sub(200)..].join("\n"),
+        }))
+    }
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    !data.iter().fold(!0, |crc, b| (0..8).fold(crc ^ *b as u32, |c, _| (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg())))
+}
+
+fn packet(payload: &[u8]) -> Vec<u8> {
+    let body = [&[0xFF], payload].concat();
+    [b"BE", &crc32(&body).to_le_bytes()[..], &body].concat()
+}
+
+const NO_ANSWER: &str = "The server isn't answering admin commands. If you just turned them on, restart the server. If it's still loading, wait a moment.";
+
+impl Rcon {
+    fn login(address: &str, password: &str, pid: u32) -> Res<Rcon> {
+        let no_answer = |_| (502, NO_ANSWER.to_string());
+        let socket = UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect(address).map(|_| s)).map_err(no_answer)?;
+        socket.send(&packet(&[&[0], password.as_bytes()].concat())).map_err(no_answer)?;
+        let mut r = Rcon { socket, seq: 0, pid, used: Instant::now() };
+        match r.receive(Duration::from_secs(3)).as_deref() {
+            Some([0, 1]) => Ok(r),
+            Some([0, ..]) => Err((502, "The server refused the admin password. Restart the server to use the saved config.".into())),
+            _ => Err((502, NO_ANSWER.into())),
+        }
+    }
+
+    /// Next packet's type and data. Server messages (type 2) must be acknowledged or they are sent again.
+    fn receive(&mut self, wait: Duration) -> Option<Vec<u8>> {
+        let mut buf = [0u8; 65536];
+        self.socket.set_read_timeout(Some(wait.max(Duration::from_millis(1)))).ok()?;
+        let n = self.socket.recv(&mut buf).ok()?;
+        let data = buf[..n].strip_prefix(b"BE").and_then(|d| d.get(5..))?;
+        if let [2, seq, ..] = data {
+            self.socket.send(&packet(&[2, *seq])).ok()?;
+        }
+        Some(data.to_vec())
+    }
+
+    /// Reforger answers with server messages: first "Processing Command: x", then the result.
+    fn run(&mut self, cmd: &str) -> Res<String> {
+        self.socket.send(&packet(&[&[1, self.seq], cmd.as_bytes()].concat())).map_err(|_| (502, NO_ANSWER.to_string()))?;
+        self.seq = self.seq.wrapping_add(1);
+        let echo = format!("Processing Command: {cmd}");
+        let end = Instant::now() + Duration::from_secs(8);
+        let (mut started, mut seen, mut lines) = (false, vec![], Vec::<String>::new());
+        while Instant::now() < end {
+            let left = end.saturating_duration_since(Instant::now());
+            let wait = if lines.is_empty() { left } else { Duration::from_millis(200) };
+            let Some(data) = self.receive(wait) else { break };
+            let [2, seq, text @ ..] = &data[..] else { continue };
+            let text = String::from_utf8_lossy(text).into_owned();
+            if text == echo {
+                started = true;
+            } else if started && !seen.contains(seq) {
+                lines.push(text);
+            }
+            seen.push(*seq);
+        }
+        self.used = Instant::now();
+        match (started, lines.is_empty()) {
+            (false, _) => Err((502, NO_ANSWER.into())),
+            (true, true) => Err((504, "The server got the command but didn't confirm it. Check whether it worked.".into())),
+            _ => Ok(lines.join("\n")),
+        }
+    }
+}
+
+/// Rows of "number ; player ID ; name" under the header line.
+fn parse_players(text: &str) -> Vec<(u32, String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut parts = l.splitn(3, " ; ");
+            Some((parts.next()?.trim().parse().ok()?, parts.next()?.trim().to_string(), parts.next()?.trim().to_string()))
+        })
+        .collect()
+}
+
+fn valid_version(v: &str) -> bool {
+    v.len() <= 32 && v.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+/// Download with curl, so the panel needs no TLS library of its own.
+fn curl(args: &[&str], urls: &[String]) -> Option<Vec<u8>> {
+    let mut c = tool("curl");
+    if cfg!(not(windows)) {
+        c.arg("--compressed"); // the curl that comes with Windows can't do this
+    }
+    let protocol = if TEST_GITHUB.is_some() { "=http,https" } else { "=https" };
+    let out = c.args(["-gsL", "--proto", protocol]).args(args).arg("--").args(urls).output().ok()?;
+    (!out.stdout.is_empty() || out.status.success()).then_some(out.stdout)
+}
+
+/// The data inside Workshop pages. One curl call per batch, so its connection is reused.
+fn workshop(urls: &[String]) -> Vec<Value> {
+    curl(&["--max-time", "20"], urls).map_or(vec![], |out| parse_workshop(&String::from_utf8_lossy(&out)))
+}
+
+/// The JSON that Workshop pages embed; several pages may follow each other.
+fn parse_workshop(pages: &str) -> Vec<Value> {
+    pages
+        .split("<script id=\"__NEXT_DATA__\"")
+        .skip(1)
+        .filter_map(|part| {
+            let mut data: Value = serde_json::from_str(part.split_once('>')?.1.split_once("</script>")?.0).ok()?;
+            Some(data["props"]["pageProps"].take())
+        })
+        .collect()
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 16 && id.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Id and newest version of the mod on a Workshop page.
+fn newest(page: &Value) -> Option<(String, String)> {
+    let asset = &page["asset"];
+    let version = asset["currentVersionNumber"].as_str().filter(|v| !v.is_empty() && valid_version(v))?;
+    Some((asset["id"].as_str().filter(|id| valid_id(id))?.to_string(), version.to_string()))
+}
+
+/// Config entries for everything a mod needs, deepest first, without repeats.
+fn needed_mods(dependencies: &Value, out: &mut Vec<Value>) {
+    for d in dependencies.as_array().map_or(&[][..], |a| a) {
+        needed_mods(&d["dependencies"], out);
+        let (Some(id), Some(version)) = (d["asset"]["id"].as_str(), d["version"].as_str()) else { continue };
+        if valid_id(id) && valid_version(version) && !out.iter().any(|m| mod_id(m) == id) {
+            out.push(json!({"modId": id, "name": d["asset"]["name"], "version": version}));
+        }
+    }
+}
+
+/// Search the Workshop. `query` is still URL-encoded.
+fn search(query: &str, page: &str) -> Res<Value> {
+    let ok = |c: char| c.is_ascii_alphanumeric() || "%-_.!~*'()".contains(c);
+    if !query.chars().all(ok) || query.len() > 300 || !page.chars().all(|c| c.is_ascii_digit()) {
+        return bad("Bad search.");
+    }
+    let Some(mut found) = workshop(&[format!("{WORKSHOP}?search={query}&page={page}")]).pop().filter(|p| p["assets"].is_object()) else {
+        return Err((502, "Couldn't search the Arma Workshop. Try again later.".into()));
+    };
+    let rows: Vec<_> = found["assets"]["rows"]
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a["id"].as_str().is_some_and(valid_id))
+        .map(|a| {
+            let summary: String = a["summary"].as_str().unwrap_or("").chars().take(220).collect();
+            json!({"id": a["id"], "name": a["name"], "author": a["author"]["username"], "version": a["currentVersionNumber"],
+                "summary": summary, "size": a["currentVersionSize"], "rating": a["averageRating"], "ratings": a["ratingCount"]})
+        })
+        .collect();
+    Ok(json!({"count": found["assets"]["count"], "mods": rows}))
+}
+
+fn read_lossy(p: &Path) -> String {
+    String::from_utf8_lossy(&fs::read(p).unwrap_or_default()).into_owned()
+}
+
+fn parse_dependencies(gproj: &str) -> HashSet<String> {
+    let block = gproj.split_once("Dependencies {").and_then(|(_, rest)| rest.split_once('}')).map_or("", |b| b.0);
+    block.split('"').skip(1).step_by(2).map(str::to_string).collect()
+}
+
+/// Error lines without their timestamp, in order of first appearance, with counts.
+fn errors(log: &str) -> Vec<(String, u32)> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<(String, u32)> = Vec::new();
+    for line in log.lines() {
+        let mut words = line.split_whitespace().skip(1); // timestamp
+        let (Some(category), Some(level)) = (words.next(), words.next()) else { continue };
+        if level != "(E):" && level != "(F):" {
+            continue;
+        }
+        let text = format!("{category}: {}", words.collect::<Vec<_>>().join(" "));
+        match seen.get(&text) {
+            Some(&i) => out[i].1 += 1,
+            None => {
+                seen.insert(text.clone(), out.len());
+                out.push((text, 1));
+            }
+        }
+    }
+    out
+}
+
+/// The useful lines of crash.log, without its header, date and command line.
+fn crash_cause(log: &str) -> String {
+    let noise = ["---", "Log ", "Runtime mode", "CLI params"];
+    log.lines()
+        .map(str::trim)
+        .filter(|l| !noise.iter().any(|n| l.starts_with(n)))
+        .filter(|l| l.contains(|c: char| !c.is_ascii_digit() && !" .:".contains(c)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn players(log: &str) -> Vec<String> {
+    let mut names: HashMap<u32, &str> = HashMap::new();
+    let mut online = BTreeSet::new();
+    for line in log.lines() {
+        if let Some((_, rest)) = line.split_once(": Authenticated player: rplIdentity=0x") {
+            let id = rest.split(' ').next().and_then(|h| u32::from_str_radix(h, 16).ok());
+            if let (Some(id), Some((_, name))) = (id, rest.split_once(" name=")) {
+                names.insert(id, name);
+            }
+        } else if let Some((_, id)) = line.split_once(": Player connected: connectionID=") {
+            online.extend(id.trim().parse::<u32>());
+        } else if let Some((_, id)) = line.split_once(": Player disconnected: connectionID=") {
+            id.trim().parse::<u32>().map(|id| online.remove(&id)).ok();
+        }
+    }
+    online.iter().map(|id| names.get(id).unwrap_or(&"Unknown player").to_string()).collect()
+}
+
+// ---------- server list ----------
+
+struct App {
+    port: u16,
+    file: PathBuf,
+    servers: Mutex<Vec<Arc<Panel>>>,
+    /// Set when the saved list can't be read. Saving is refused then, so it isn't overwritten.
+    broken: Option<String>,
+    /// When we last looked for a new panel version, and what we found.
+    update: Mutex<Option<(Instant, Value)>>,
+}
+
+impl App {
+    fn load(port: u16, file: PathBuf, usual_places: &[PathBuf]) -> App {
+        let mut app = App { port, file, servers: Mutex::new(vec![]), broken: None, update: Mutex::new(None) };
+        let list: Res<Vec<Panel>> = match fs::read_to_string(&app.file) {
+            Ok(text) => match serde_json::from_str::<Vec<Value>>(&text) {
+                Ok(entries) => entries.iter().map(Panel::new).collect(),
+                Err(e) => Err((500, e.to_string())),
+            },
+            // First start: use a server from one of the usual folders.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(usual_places
+                .iter()
+                .filter_map(|dir| Panel::new(&json!({"dir": dir})).ok())
+                .filter(|p| p.check_files().is_ok())
+                .collect()),
+            Err(e) => Err((500, e.to_string())),
+        };
+        match list {
+            Ok(list) => app.servers = Mutex::new(list.into_iter().map(Arc::new).collect()),
+            Err((_, e)) => app.broken = Some(format!("Can't read your server list, {}: {e}", app.file.display())),
+        }
+        app
+    }
+
+    fn save(&self, list: &[Arc<Panel>]) -> Res<()> {
+        let dir = self.file.with_file_name("");
+        let text = to_text(&list.iter().map(|p| p.entry()).collect());
+        fs::create_dir_all(dir).and_then(|_| write_atomic(&self.file, &text)).map_err(fail("Can't save the server list"))
+    }
+
+    fn list(&self) -> Res<Value> {
+        if let Some(e) = &self.broken {
+            return Err((500, e.clone()));
+        }
+        let servers = self.servers.lock().unwrap().clone();
+        let rows = servers.iter().map(|p| {
+            let mut row = p.entry();
+            row["id"] = json!(p.id());
+            row["name"] = p.read_config().map_or(Value::Null, |(c, _)| c["game"]["name"].clone());
+            row["running"] = json!(p.find().is_some());
+            row
+        });
+        Ok(rows.collect())
+    }
+
+    /// Add a server, or replace the one whose id is given. Never touches the server's own files.
+    fn put(&self, body: &Value) -> Res<Value> {
+        self.list()?;
+        let new = Panel::new(body)?;
+        new.check_files()?;
+        let id = new.id();
+        let mut servers = self.servers.lock().unwrap();
+        let mut list = servers.clone();
+        let old = list.iter().position(|p| body["id"] == p.id());
+        if list.iter().enumerate().any(|(i, p)| p.id() == id && Some(i) != old) {
+            return bad("That server is already in the list.");
+        }
+        match old {
+            Some(i) => list[i] = Arc::new(new),
+            None => list.push(Arc::new(new)),
+        }
+        self.save(&list)?;
+        *servers = list;
+        Ok(json!({"id": id}))
+    }
+
+    fn forget(&self, body: &Value) -> Res<Value> {
+        self.list()?;
+        let mut servers = self.servers.lock().unwrap();
+        let list: Vec<_> = servers.iter().filter(|p| body["id"] != p.id()).cloned().collect();
+        self.save(&list)?;
+        *servers = list;
+        Ok(json!({"ok": true}))
+    }
+
+    fn get(&self, id: &str) -> Res<Arc<Panel>> {
+        self.servers.lock().unwrap().iter().find(|p| p.id() == id).cloned().ok_or((404, "That server is not in the list.".into()))
+    }
+
+    /// An admin port that no listed server uses and nothing listens on.
+    fn free_rcon_port(&self) -> u64 {
+        let servers = self.servers.lock().unwrap();
+        let used: Vec<_> = servers.iter().filter_map(|p| p.read_config().ok()?.0["rcon"]["port"].as_u64()).collect();
+        (FIRST_RCON_PORT..FIRST_RCON_PORT + 1000)
+            .find(|p| !used.contains(p) && UdpSocket::bind(("127.0.0.1", *p as u16)).is_ok())
+            .unwrap_or(FIRST_RCON_PORT)
+    }
+}
+
+// ---------- panel updates ----------
+
+struct Update {
+    version: String,
+    notes: String,
+    url: String,
+    sha256: String,
+}
+
+fn version_key(v: &str) -> Option<[u32; 3]> {
+    let parts: Vec<u32> = v.split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    parts.try_into().ok()
+}
+
+fn release_file() -> String {
+    format!("commander-{}-{}{}", env::consts::OS, env::consts::ARCH, env::consts::EXE_SUFFIX)
+}
+
+/// Put the new program in place of the running one.
+fn swap(new: &Path, program: &Path) -> std::io::Result<()> {
+    if cfg!(unix) {
+        return fs::rename(new, program);
+    }
+    // Windows doesn't let us replace a running program, but it can be moved aside.
+    let old = old_program(program);
+    let _ = fs::remove_file(&old);
+    fs::rename(program, &old)?;
+    fs::rename(new, program).inspect_err(|_| {
+        let _ = fs::rename(&old, program);
+    })
+}
+
+fn old_program(program: &Path) -> PathBuf {
+    program.with_file_name(format!("commander-old{}", env::consts::EXE_SUFFIX))
+}
+
+/// Start `program` in place of this process. Only returns if that fails.
+fn become_program(program: &Path, args: Vec<String>) -> std::io::Error {
+    let mut c = Command::new(program);
+    c.args(args);
+    #[cfg(unix)]
+    return std::os::unix::process::CommandExt::exec(&mut c);
+    #[cfg(windows)]
+    match c.arg("--restarted").spawn() {
+        Ok(_) => std::process::exit(0),
+        Err(e) => e,
+    }
+}
+
+/// The newest release that is newer than `current` and has a program we can verify.
+fn newest_release(releases: &Value, current: &str) -> Option<Update> {
+    let file = release_file();
+    let from = format!("{GITHUB}/{REPO}/releases/download/");
+    releases
+        .as_array()?
+        .iter()
+        .filter(|r| r["draft"] == false && r["prerelease"] == false)
+        .filter_map(|r| {
+            let version = r["tag_name"].as_str()?.trim_start_matches('v');
+            let asset = r["assets"].as_array()?.iter().find(|a| a["name"] == file.as_str())?;
+            let url = asset["browser_download_url"].as_str().filter(|u| u.starts_with(&from))?;
+            let sha256 = asset["digest"].as_str()?.strip_prefix("sha256:")?;
+            (sha256.len() == 64 && version_key(version)? > version_key(current)?).then(|| Update {
+                version: version.into(),
+                notes: r["body"].as_str().unwrap_or("").into(),
+                url: url.into(),
+                sha256: sha256.to_lowercase(),
+            })
+        })
+        .max_by_key(|u| version_key(&u.version))
+}
+
+fn find_update() -> Option<Update> {
+    let url = format!("{GITHUB_API}/repos/{REPO}/releases?per_page=10");
+    let out = curl(&["-f", "--max-time", "10", "-A", "commander"], &[url])?;
+    newest_release(&serde_json::from_slice(&out).ok()?, VERSION)
+}
+
+impl App {
+    /// Looks at most once an hour, because GitHub limits anonymous requests.
+    fn update_info(&self) -> Res<Value> {
+        let mut seen = self.update.lock().unwrap();
+        if seen.as_ref().is_none_or(|(when, _)| when.elapsed() > Duration::from_secs(3600)) {
+            let found = find_update().map(|u| json!({"version": u.version, "notes": u.notes}));
+            *seen = Some((Instant::now(), json!(found)));
+        }
+        Ok(json!({"current": VERSION, "update": seen.as_ref().map(|s| &s.1)}))
+    }
+
+    /// Download, verify and swap in the new program, then restart into it.
+    fn install_update(self: &Arc<Self>) -> Res<Value> {
+        let _one = self.update.lock().unwrap();
+        let Some(u) = find_update() else { return Err((502, "Couldn't find the update on GitHub. Try again later.".into())) };
+        let program = env::current_exe().map_err(fail("Can't find Commander's own file"))?;
+        let new = program.with_file_name(format!("commander-new{}", env::consts::EXE_SUFFIX));
+        let result = Self::download(&u, &new).and_then(|_| swap(&new, &program).map_err(fail("Can't replace Commander")));
+        if let Err(e) = result {
+            let _ = fs::remove_file(&new);
+            return Err(e);
+        }
+        let app = self.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500)); // let the page get its answer
+            // Wait for config saves and server restarts to finish. Arma servers are separate programs and keep running.
+            let servers = app.servers.lock().unwrap();
+            let _busy: Vec<_> = servers.iter().map(|p| p.lock.lock()).collect();
+            let error = become_program(&program, env::args().skip(1).filter(|a| a != "--open" && a != "--restarted").collect());
+            eprintln!("Can't restart Commander: {error}");
+            std::process::exit(1);
+        });
+        Ok(json!({"version": u.version}))
+    }
+
+    /// End Commander once config saves and server restarts are done. Arma servers keep running.
+    fn quit(self: &Arc<Self>) -> Res<Value> {
+        let app = self.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300)); // let the page get its answer
+            let servers = app.servers.lock().unwrap();
+            let _busy: Vec<_> = servers.iter().map(|p| p.lock.lock()).collect();
+            std::process::exit(0);
+        });
+        Ok(json!({"ok": true}))
+    }
+
+    fn download(u: &Update, to: &Path) -> Res<()> {
+        let failed = |why: &str| Err((502, format!("The update was not installed: {why}")));
+        // Creating the file first shows whether the folder is writable.
+        fs::File::create(to).map_err(fail("Can't write next to Commander's own file"))?;
+        let target = to.to_string_lossy();
+        if curl(&["-f", "--max-time", "300", "-o", &target], std::slice::from_ref(&u.url)).is_none() {
+            return failed("the download failed. Try again later.");
+        }
+        let sum = Sha256::digest(fs::read(to).map_err(fail("Can't read the update"))?);
+        if sum.iter().map(|b| format!("{b:02x}")).collect::<String>() != u.sha256 {
+            return failed("the download is damaged.");
+        }
+        #[cfg(unix)]
+        fs::set_permissions(to, std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(fail("Can't make the update runnable"))?;
+        // Try it before replacing a panel that works.
+        match tool(to).arg("--version").output() {
+            Ok(o) if String::from_utf8_lossy(&o.stdout).trim() == u.version => Ok(()),
+            _ => failed("the new version doesn't run on this system."),
+        }
+    }
+}
+
+// ---------- web ----------
+
+fn header<'a>(req: &'a Request, name: &'static str) -> &'a str {
+    req.headers().iter().find(|h| h.field.equiv(name)).map_or("", |h| h.value.as_str())
+}
+
+/// Other websites must not be able to drive the panel: check Host (DNS rebinding) and Origin.
+fn allowed(req: &Request, port: u16) -> bool {
+    let ok = |host: &str| host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}");
+    let origin_ok = header(req, "Origin").strip_prefix("http://").is_some_and(ok);
+    ok(header(req, "Host"))
+        && (*req.method() == Method::Get || (origin_ok && header(req, "Content-Type") == "application/json"))
+}
+
+fn route(app: &Arc<App>, req: &mut Request) -> Res<Value> {
+    let url = req.url().to_string();
+    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+    let param = |name: &str| query.split('&').filter_map(|p| p.split_once('=')).find(|p| p.0 == name).map_or("", |p| p.1);
+    let panel = || app.get(param("server"));
+    if *req.method() == Method::Get {
+        return match path {
+            "/api/servers" => app.list(),
+            "/api/update" => app.update_info(),
+            "/api/search" => search(param("q"), param("page")),
+            "/api/state" => panel()?.state(),
+            "/api/mods" => panel()?.list_mods(),
+            "/api/backups" => panel()?.list_backups(),
+            "/api/log" => panel()?.log(param("run")),
+            _ => Err((404, "Not found".into())),
+        };
+    }
+    let mut text = String::new();
+    req.as_reader().take(1 << 20).read_to_string(&mut text).map_err(fail("Bad request"))?;
+    let Ok(body) = serde_json::from_str::<Value>(&text) else { return bad("Bad request") };
+    match path {
+        "/api/servers" => app.put(&body),
+        "/api/update" => app.install_update(),
+        "/api/quit" => app.quit(),
+        "/api/mods/add" => panel()?.add_mod(&body),
+        "/api/servers/forget" => app.forget(&body),
+        "/api/mods" => panel()?.change_mods(&body),
+        "/api/updates" => panel()?.updates(),
+        "/api/restore" => panel()?.restore(&body),
+        "/api/admin/enable" => panel()?.enable_admin(app.free_rcon_port()),
+        "/api/admin" => panel()?.admin(&body),
+        "/api/start" => panel()?.start(),
+        "/api/stop" => panel()?.stop(false),
+        "/api/kill" => panel()?.stop(true),
+        "/api/restart" => panel()?.restart(),
+        _ => Err((404, "Not found".into())),
+    }
+}
+
+fn handle(app: &Arc<App>, mut req: Request) {
+    let (status, kind, body) = if !allowed(&req, app.port) {
+        (403, "text/plain", "Forbidden".to_string())
+    } else if *req.method() == Method::Get && req.url() == "/" {
+        (200, "text/html; charset=utf-8", PAGE.replace("{VERSION}", VERSION))
+    } else {
+        match route(app, &mut req) {
+            Ok(v) => (200, "application/json", v.to_string()),
+            Err((code, msg)) => (code, "application/json", json!({"error": msg}).to_string()),
+        }
+    };
+    let mut res = Response::from_string(body).with_status_code(status);
+    // DENY framing, so a website can't trick a click on Stop.
+    for (k, v) in [("Content-Type", kind), ("Cache-Control", "no-store"), ("X-Frame-Options", "DENY")] {
+        res.add_header(Header::from_bytes(k, v).expect("static header"));
+    }
+    let _ = req.respond(res);
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version") {
+        return println!("{VERSION}");
+    }
+    #[cfg(windows)]
+    if let [flag, pid] = &args[..]
+        && flag == "--ctrl-c"
+    {
+        std::process::exit(if pid.parse().is_ok_and(send_ctrl_c) { 0 } else { 1 });
+    }
+    // Whatever started us may ignore Ctrl+C, and servers would inherit that and never stop.
+    // SAFETY: a null handler with 0 only switches normal Ctrl+C handling back on.
+    #[cfg(windows)]
+    unsafe {
+        SetConsoleCtrlHandler(std::ptr::null(), 0);
+    }
+    // Started again by an update: the page is already open, and the old process may still hold the port.
+    let restarted = args.iter().any(|a| a == "--restarted");
+    // On Windows people start it with a double-click, so it always opens the page.
+    let open = !restarted && (cfg!(windows) || args.iter().any(|a| a == "--open"));
+    let port = match args.iter().position(|a| a == "--port").map(|i| args.get(i + 1).and_then(|p| p.parse().ok())) {
+        None => DEFAULT_PORT,
+        Some(Some(p)) => p,
+        Some(None) => {
+            eprintln!("Usage: commander [--open] [--port NUMBER] [--version]");
+            std::process::exit(2);
+        }
+    };
+    let url = format!("http://127.0.0.1:{port}/");
+    let browser = || {
+        if open {
+            open_browser(&url);
+        }
+    };
+    let begin = Instant::now();
+    let bound = loop {
+        match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Err(_) if restarted && begin.elapsed() < Duration::from_secs(10) => thread::sleep(Duration::from_millis(100)),
+            result => break result,
+        }
+    };
+    if let (Ok(_), Ok(program)) = (&bound, env::current_exe()) {
+        let _ = fs::remove_file(old_program(&program)); // left behind by an update on Windows
+    }
+    let listener = match bound {
+        Ok(l) => l,
+        Err(e) => {
+            // Usually the panel is already running, so just show it.
+            eprintln!("Can't use port {port}: {e}");
+            browser();
+            std::process::exit(if open { 0 } else { 1 });
+        }
+    };
+    let server = Arc::new(Server::from_listener(listener, None).expect("start web server"));
+    let settings = env::var_os(if cfg!(windows) { "APPDATA" } else { "XDG_CONFIG_HOME" }).map_or_else(|| home().join(".config"), PathBuf::from);
+    let mut usual_places = vec![home().join("reforger-server"), home().join("arma-reforger-server")];
+    let steam = "steamapps/common/Arma Reforger Server";
+    match env::var_os("ProgramFiles(x86)") {
+        Some(programs) => usual_places.push(Path::new(&programs).join("Steam").join(steam)),
+        None => usual_places.push(home().join(".local/share/Steam").join(steam)),
+    }
+    let app = Arc::new(App::load(port, settings.join("commander/servers.json"), &usual_places));
+    println!("Commander: {url}");
+    browser();
+    // Several workers, because a restart keeps one busy until the server has stopped.
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let (server, app) = (server.clone(), app.clone());
+            thread::spawn(move || {
+                while let Ok(req) = server.recv() {
+                    handle(&app, req);
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        let _ = w.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn panel(name: &str) -> Panel {
+        let dir = env::temp_dir().join(format!("commander-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let m = |id: &str| json!({"modId": id, "name": format!("Mod {id}"), "version": "1.0"});
+        let config = json!({"bindPort": 2001, "game": {"password": "pw", "mods": [m("A"), m("B"), m("C"), m("D")]}});
+        fs::write(dir.join("config.json"), to_text(&config)).unwrap();
+        fs::write(server_program(&dir), "").unwrap();
+        Panel::new(&json!({"dir": dir})).unwrap()
+    }
+
+    fn change(p: &Panel, changes: Value) -> Res<Value> {
+        let rev = p.read_config().unwrap().1;
+        p.change_mods(&json!({"rev": rev, "changes": changes}))
+    }
+
+    fn order(p: &Panel) -> String {
+        mods(&p.read_config().unwrap().0).iter().map(mod_id).collect()
+    }
+
+    #[test]
+    fn mods_come_back_in_place_and_undo_works() {
+        let p = panel("mods");
+        let original = fs::read_to_string(&p.config).unwrap();
+        change(&p, json!([{"modId": "B", "on": false}])).unwrap();
+        change(&p, json!([{"modId": "C", "on": false}])).unwrap();
+        assert_eq!(order(&p), "AD");
+        assert_eq!(p.list_mods().unwrap()["mods"].as_array().unwrap().len(), 4);
+        change(&p, json!([{"modId": "B", "on": true, "version": "1.0"}])).unwrap();
+        change(&p, json!([{"modId": "C", "on": true, "version": "1.0"}])).unwrap();
+        assert_eq!(fs::read_to_string(&p.config).unwrap(), original);
+
+        change(&p, json!([{"modId": "A", "on": true, "version": ""}])).unwrap();
+        assert!(mods(&p.read_config().unwrap().0)[0].get("version").is_none());
+        let newest = p.backup_files()[0].0.clone();
+        p.restore(&json!({"rev": p.read_config().unwrap().1, "name": newest})).unwrap();
+        assert_eq!(fs::read_to_string(&p.config).unwrap(), original);
+        assert_eq!(p.backup_files().len(), 6);
+        fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    #[test]
+    fn bad_input_changes_nothing() {
+        let p = panel("bad");
+        let original = fs::read_to_string(&p.config).unwrap();
+        assert_eq!(p.change_mods(&json!({"rev": "old", "changes": []})).unwrap_err().0, 409);
+        assert!(change(&p, json!([{"modId": "Z", "on": true}])).is_err());
+        assert!(change(&p, json!([{"modId": "A", "on": true, "version": "1.0; rm"}])).is_err());
+        assert!(change(&p, json!([])).is_err());
+        let rev = p.read_config().unwrap().1;
+        assert!(p.restore(&json!({"rev": rev, "name": "../config.json"})).is_err());
+        assert!(p.log("../..").is_err());
+        assert_eq!(fs::read_to_string(&p.config).unwrap(), original);
+        assert!(p.backup_files().is_empty());
+        fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    /// Bytes recorded from the real server (1.9).
+    #[test]
+    fn makes_date_stamps() {
+        assert_eq!(stamp(0), "19700101-000000");
+        assert_eq!(stamp(951_827_696), "20000229-123456");
+        assert_eq!(stamp(1_798_761_599), "20261231-235959");
+    }
+
+    #[test]
+    fn talks_rcon() {
+        assert_eq!(packet(&[0, 1]), b"BEi\xdd\xde6\xff\x00\x01");
+        assert_eq!(packet(b"\x02\x08Player not found"), b"BE4\xf8\x026\xff\x02\x08Player not found");
+
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap().to_string();
+        let fake = thread::spawn(move || {
+            let mut buf = [0; 999];
+            let (n, to) = server.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[7..n], b"\x00pw");
+            let send = |p: &[u8]| server.send_to(&packet(p), to).unwrap();
+            send(b"\x00\x01");
+            send(b"\x02\x00Logged In! Client ID: #0");
+            let n = loop {
+                let n = server.recv(&mut buf).unwrap();
+                if buf[7] == 1 {
+                    break n;
+                }
+            };
+            assert_eq!(&buf[7..n], b"\x01\x00players");
+            send(b"\x01\x00");
+            send(b"\x02\x01Processing Command: players");
+            let list = b"\x02\x02Players on server: [Player#] ; [Player UID] ; [Player Name]\n1 ; ab-1 ; Greg\n12 ; ab-2 ; A ; B";
+            send(list);
+            send(list); // a repeated message must not count twice
+            server // stays open until the client is done
+        });
+        let answer = Rcon::login(&address, "pw", 1).unwrap().run("players").unwrap();
+        fake.join().unwrap();
+        let want = [(1, "ab-1", "Greg"), (12, "ab-2", "A ; B")].map(|(n, u, p)| (n, u.to_string(), p.to_string()));
+        assert_eq!(parse_players(&answer), want);
+    }
+
+    #[test]
+    fn admin_setup_is_local_and_undoable() {
+        let p = panel("admin");
+        p.enable_admin(20001).unwrap();
+        let rcon = p.read_config().unwrap().0["rcon"].clone();
+        assert_eq!(rcon["address"], "127.0.0.1");
+        assert_eq!(rcon["password"].as_str().unwrap().len(), 32);
+        assert!(!p.state().unwrap().to_string().contains(rcon["password"].as_str().unwrap()));
+        assert_eq!(rcon["port"], 20001);
+        assert!(p.enable_admin(20001).is_err());
+        assert_eq!(p.backup_files().len(), 1);
+        let bad_uid = json!({"action": "ban", "uid": "x 0 y", "seconds": 0});
+        assert_eq!(p.admin(&bad_uid).unwrap_err().0, 400);
+        fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_a_list_of_servers() {
+        let (a, b) = (panel("list-a"), panel("list-b"));
+        let file = a.dir.join("settings/servers.json");
+        let load = || App::load(1, file.clone(), &[a.dir.clone(), "/nowhere".into()]);
+        let dirs = |app: &App| -> Vec<PathBuf> { app.servers.lock().unwrap().iter().map(|p| p.dir.clone()).collect() };
+        let app = load();
+        assert_eq!(dirs(&app), [a.dir.clone()]); // found by itself on the first start
+
+        // A second config in the same folder is its own server, with its own backups.
+        let second = a.dir.join("event.json");
+        fs::copy(&a.config, &second).unwrap();
+        let id = app.put(&json!({"dir": a.dir, "config": second, "args": "-maxFPS 30"})).unwrap()["id"].clone();
+        let event = app.get(id.as_str().unwrap()).unwrap();
+        change(&event, json!([{"modId": "A", "on": false}])).unwrap();
+        assert_eq!((order(&event), order(&a)), ("BCD".into(), "ABCD".into()));
+        assert_eq!((event.backup_files().len(), a.backup_files().len()), (1, 0));
+        assert!(a.off_mods().unwrap().is_empty());
+
+        assert!(app.put(&json!({"dir": a.dir})).is_err()); // already listed
+        assert!(app.put(&json!({"dir": "relative"})).is_err());
+        assert!(app.put(&json!({"dir": "/nowhere"})).is_err());
+        assert!(app.put(&json!({"dir": b.dir, "args": "-config /x"})).is_err());
+        app.put(&json!({"id": id, "dir": b.dir})).unwrap(); // edit
+        assert_eq!(dirs(&load()), [a.dir.clone(), b.dir.clone()]);
+        app.forget(&json!({"id": a.id()})).unwrap();
+        assert_eq!(dirs(&load()), [b.dir.clone()]);
+        assert!(a.config.exists());
+
+        fs::write(&file, "oops").unwrap();
+        assert!(load().put(&json!({"dir": a.dir})).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "oops");
+        fs::remove_dir_all(&a.dir).unwrap();
+        fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
+    fn reads_workshop_pages() {
+        let (a, b, c) = ("A".repeat(16), "B".repeat(16), "C".repeat(16));
+        let page = |id: &str, v: &str| {
+            let data = json!({"props": {"pageProps": {"asset": {"id": id, "currentVersionNumber": v}}}});
+            format!("<html><script id=\"__NEXT_DATA__\" type=\"application/json\">{data}</script></html>")
+        };
+        let pages = page(&a, "1.2.10") + "<html>Not found</html>" + &page(&b, "<b>") + &page("../x", "1.0") + &page(&c, "3.0");
+        let found: Vec<_> = parse_workshop(&pages).iter().filter_map(newest).collect();
+        assert_eq!(found, [(a.clone(), "1.2.10".into()), (c.clone(), "3.0".into())]);
+
+        let dep = |id: &str, deps: Value| json!({"asset": {"id": id, "name": "x"}, "version": "1.0", "dependencies": deps});
+        let mut out = vec![];
+        needed_mods(&json!([dep(&a, json!([dep(&b, json!([]))])), dep(&b, json!([])), dep("bad", json!([]))]), &mut out);
+        assert_eq!(out.iter().map(mod_id).collect::<Vec<_>>(), [&b, &a]);
+        assert!(search("a&b=[1]", "1").is_err());
+    }
+
+    #[test]
+    fn picks_only_safe_newer_releases() {
+        let release = |tag: &str, url: &str, digest: Value| {
+            let name = release_file();
+            json!({"tag_name": tag, "draft": false, "prerelease": false, "body": "Notes",
+                "assets": [{"name": name, "browser_download_url": url, "digest": digest}]})
+        };
+        let good = format!("{GITHUB}/{REPO}/releases/download/x");
+        let sha = json!(format!("sha256:{}", "a".repeat(64)));
+        let pick = |list: Value| newest_release(&list, "1.9.0").map(|u| u.version);
+        assert_eq!(pick(json!([release("v1.9.1", &good, sha.clone()), release("v1.10.0", &good, sha.clone())])), Some("1.10.0".into()));
+        assert_eq!(pick(json!([release("v1.9.0", &good, sha.clone()), release("v1.8.9", &good, sha.clone())])), None);
+        assert_eq!(pick(json!([release("v2.0.0", "https://evil.example/x", sha.clone())])), None);
+        assert_eq!(pick(json!([release("v2.0.0", &good, Value::Null), release("v2.0.0-beta", &good, sha.clone())])), None);
+        let mut draft = release("v2.0.0", &good, sha);
+        draft["draft"] = json!(true);
+        assert_eq!(pick(json!([draft])), None);
+        assert_eq!(pick(json!({"message": "Not Found"})), None);
+    }
+
+    #[test]
+    fn reads_server_logs() {
+        let log = "20:29:33.823 ENGINE    (E): Unable to initialize the game\n\
+                   20:29:33.082  SCRIPT    (W): 'RoomID' is obsolete\n\
+                   20:29:34.000   ENGINE (E): Unable to  initialize the game\n";
+        assert_eq!(errors(log), [("ENGINE: Unable to initialize the game".to_string(), 2)]);
+
+        let log = "17:22:41.925 BACKEND      : Authenticated player: rplIdentity=0x00000000 identityId=x name=Greg\n\
+                   17:22:50.638 NETWORK      : Player connected: connectionID=0\n\
+                   17:22:57.824 BACKEND      : Authenticated player: rplIdentity=0x0000000a identityId=y name=Two Words\n\
+                   17:23:08.471 NETWORK      : Player connected: connectionID=10\n\
+                   18:41:35.387 NETWORK      : Player disconnected: connectionID=0\n";
+        assert_eq!(players(log), ["Two Words"]);
+
+        let crash = "-----\nLog /x/crash.log started at 2026\n\n28.11 2026 20:29:32\nCan't compile \"Game\"!\n\na.c(354): bad\n\nRuntime mode\nCLI params: x\n";
+        assert_eq!(crash_cause(crash), "Can't compile \"Game\"!\na.c(354): bad");
+        assert_eq!(parse_dependencies("X {\r\n Dependencies {\r\n  \"AA\" \"BB\"\r\n }\r\n \"CC\""), ["AA", "BB"].map(String::from).into());
+    }
+}
