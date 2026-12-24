@@ -1,7 +1,7 @@
 # Commander
 
 A small control panel for Arma Reforger dedicated servers, and for LAN games you host from the game, for Windows and Linux. It runs on the same machine as the
-server and opens in your browser.
+server, in its own window. Closing the window leaves it running in the tray.
 
 - **Server:** start, stop, restart, force stop; players, uptime, memory. Servers keep running if Commander closes.
 - **Settings:** server name, scenario, player limit, passwords, view distance and more, without editing the config file.
@@ -43,7 +43,7 @@ in a folder of its own and double-click it. Windows may warn about it, because i
 curl -fsSL https://raw.githubusercontent.com/GhostfazeRel/commander/main/install.sh | sh
 ```
 
-Then open **Commander** from your app launcher, or run `~/.local/bin/commander --open`.
+Then open **Commander** from your app launcher, or run `~/.local/bin/commander`.
 
 ### From source
 
@@ -52,7 +52,8 @@ Install [Rust](https://rustup.rs), then run `cargo build --release`. On Linux, `
 ## First start
 
 Commander looks for a server in `reforger-server` and `arma-reforger-server` in your home folder, and in the Steam library.
-If yours is elsewhere, type its folder in. To close Commander, press **Quit** at the bottom of the page.
+If yours is elsewhere, type its folder in. Closing the window keeps Commander running, so automation goes on. To end it, pick **Quit** in its tray menu; starting it
+again brings the window back. It can also tell you on the desktop when a server crashes, starts or stops, or someone joins.
 
 ## Install an Arma server
 
@@ -77,7 +78,7 @@ This was built from the game's logs and program, and not yet tried with a real h
 
 ## Automation
 
-Open **Automation** in Commander. It works while Commander is running, also with the page closed, so there is a switch to start Commander with the computer.
+Open **Automation** in Commander. It works while Commander is running, also with the window closed, so there is a switch to start Commander with the computer.
 
 - **After a crash** the server starts again, but stays off after 3 crashes in 10 minutes. Stop the server with Commander's own button: a server that is killed in another way counts as crashed.
 - **Planned restarts** use the computer's own time, and don't warn the players first.
@@ -85,7 +86,8 @@ Open **Automation** in Commander. It works while Commander is running, also with
 
 ## Server on another machine
 
-Run Commander there, then connect from your own computer and open http://127.0.0.1:8791:
+Run `commander --web` there, which serves Commander as a page instead of a window. Then connect from your own computer and
+open http://127.0.0.1:8791:
 
 ```sh
 ssh -L 8791:127.0.0.1:8791 you@your-server

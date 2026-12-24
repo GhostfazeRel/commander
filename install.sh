@@ -27,4 +27,4 @@ Terminal=false
 Categories=Game;
 Keywords=arma;reforger;server;mods;
 D
-echo "Done. Open \"Commander\" from your app launcher, or run: $bin/commander --open"
+echo "Done. Open \"Commander\" from your app launcher, or run: $bin/commander"
