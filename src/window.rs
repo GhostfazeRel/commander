@@ -60,13 +60,13 @@ pub struct Window {
     send: Sender<Then>,
     answers: Receiver<Then>,
     pub looking: bool,
-    looked: Option<Instant>,
+    pub looked: Option<Instant>,
 
     pub server: String,
     pub servers: Vec<Value>,
     pub state: Value,
     /// Why there is no state, if there is none.
-    trouble: String,
+    pub trouble: String,
     pub log: Value,
     /// The run that was picked; empty means the newest.
     run: String,
@@ -176,7 +176,8 @@ impl Window {
     /// unless another server was opened meanwhile.
     pub fn ask(&self, url: &str, body: Option<Value>, then: impl FnOnce(&mut Window, Res<Value>) + Send + 'static) {
         let (path, query) = url.split_once('?').unwrap_or((url, ""));
-        let (url, server) = (format!("{path}?server={}&{query}", self.server), self.server.clone());
+        // The first "server" wins, so a url can name another one than the open server.
+        let (url, server) = (format!("{path}?{query}&server={}", self.server), self.server.clone());
         let (app, send, ctx) = (self.app.clone(), self.send.clone(), self.ctx.clone());
         thread::spawn(move || {
             let answer = call(&app, &url, body.as_ref());
@@ -216,6 +217,10 @@ impl Window {
 
     fn looked(&mut self, server: &str, run: &str, servers: Res<Value>, rest: Option<(Res<Value>, Res<Value>, Res<Value>)>) {
         self.looking = false;
+        // A look that started under another server has an old list, which could switch back.
+        if server != self.server {
+            return self.looked = None;
+        }
         match servers {
             Ok(v) => self.servers = v.as_array().cloned().unwrap_or_default(),
             Err((_, e)) => self.trouble = e,
@@ -224,7 +229,7 @@ impl Window {
             let first = self.servers.iter().find(|s| s["running"] == true).or(self.servers.first());
             return self.show(&first.map_or(String::new(), |s| text(s, "id").to_string()));
         }
-        let Some((state, log, stats)) = rest.filter(|_| server == self.server && run == self.run) else { return self.looked = None };
+        let Some((state, log, stats)) = rest.filter(|_| run == self.run) else { return self.looked = None };
         match state {
             Ok(v) => (self.state, self.trouble) = (v, String::new()),
             Err((_, e)) => self.trouble = e,
@@ -466,6 +471,9 @@ impl Window {
         }
         if ui.add(button("Servers")).clicked() {
             screens::servers::open(self);
+        }
+        if !lan && self.servers.iter().any(|s| text(s, "id") == "lan") && ui.add(mint_button("LAN game")).clicked() {
+            self.open_server("lan");
         }
     }
 
@@ -861,7 +869,12 @@ impl eframe::App for Window {
             self.draw_problems(ui, Rect::from_min_max(top.min, top.max - vec2(0.0, gap / 2.0)));
             self.draw_backups(ui, Rect::from_min_max(bottom.min + vec2(0.0, gap / 2.0), bottom.max));
         }
-        ui.painter().text(foot.center(), Align2::CENTER_CENTER, format!("COMMANDER {VERSION}"), mono(11.0), DIM);
+        let version = ui.painter().text(foot.center() - vec2(24.0, 0.0), Align2::CENTER_CENTER, format!("COMMANDER {VERSION}  ·"), mono(11.0), DIM);
+        let at = Rect::from_min_size(pos2(version.right() + 6.0, foot.center().y - 9.0), vec2(40.0, 18.0));
+        let quit = ui.put(at, Button::new(RichText::new("Quit").font(mono(11.0)).color(DIM).underline()).frame(false));
+        if quit.on_hover_text("Closing the window keeps Commander running. Quit ends it.").clicked() {
+            screens::update::quit(self);
+        }
         screens::draw(self);
         self.draw_question();
         self.draw_toast();

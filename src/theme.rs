@@ -124,7 +124,8 @@ pub fn screen(ctx: &Context, title: &str, width: f32, add: impl FnOnce(&mut Ui))
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui.add(button("Close")).clicked());
         });
         ui.add_space(8.0);
-        ScrollArea::vertical().id_salt(title).max_height(room.y - 44.0).show(ui, |ui| {
+        // Without the minimum, the screen can't grow when something in it opens.
+        ScrollArea::vertical().id_salt(title).max_height(room.y - 44.0).min_scrolled_height(room.y - 44.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui);
         });

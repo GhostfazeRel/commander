@@ -7,6 +7,7 @@ pub mod log;
 pub mod mods;
 pub mod servers;
 pub mod settings;
+pub mod update;
 
 use crate::window::Window;
 
@@ -18,12 +19,13 @@ pub struct Screens {
     pub mods: mods::State,
     pub servers: servers::State,
     pub settings: settings::State,
+    pub update: update::State,
 }
 
 impl Screens {
-    /// Another server was opened: only the server list stays.
+    /// Another server was opened: only the server list and the update prompt stay.
     pub fn close_for_server(&mut self) {
-        *self = Screens { servers: std::mem::take(&mut self.servers), ..Default::default() };
+        *self = Screens { servers: std::mem::take(&mut self.servers), update: std::mem::take(&mut self.update), ..Default::default() };
     }
 }
 
@@ -34,4 +36,5 @@ pub fn draw(w: &mut Window) {
     mods::draw(w);
     servers::draw(w);
     settings::draw(w);
+    update::draw(w);
 }
