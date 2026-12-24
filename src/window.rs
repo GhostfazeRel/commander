@@ -580,7 +580,7 @@ impl Window {
                         }
                         self.say("Press Save to keep the new versions.");
                     }
-                    ui.add(input(&mut self.filter, "Find a mod").desired_width(ui.available_width() - 24.0));
+                    ui.add(input(&mut self.filter, "Find a mod").desired_width(ui.available_width()));
                 });
             });
             if !self.edits.is_empty() {
