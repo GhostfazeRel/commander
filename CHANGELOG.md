@@ -2,6 +2,16 @@
 
 `+` added, `=` changed, `-` removed
 
+## 0.5.0
+
+```diff
++ Install a new Arma server from Commander, no Steam account needed
++ Update the Arma server with one button, with progress and cancel
++ Player history: who played, when and for how long, taken from the server's logs
++ Ban someone who already left
+= Commander doesn't quit or update itself in the middle of an installation
+```
+
 ## 0.4.0
 
 ```diff

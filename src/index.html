@@ -91,6 +91,10 @@ summary { cursor: pointer; margin-top: 14px; font-size: 13px; color: var(--dim);
 dialog { width: min(720px, calc(100vw - 32px)); max-height: 80vh; color: inherit; overflow: auto; }
 .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; }
 form select { width: 100%; }
+progress { appearance: none; height: 6px; border: 0; border-radius: 3px; background: var(--line2); overflow: hidden; }
+progress::-webkit-progress-bar { background: var(--line2); } progress::-webkit-progress-value { background: var(--mint); } progress::-moz-progress-bar { background: var(--mint); }
+progress:indeterminate { opacity: .5; }
+#history summary { margin: 0; color: var(--text); }
 #logBox { width: min(1200px, calc(100vw - 32px)); }
 #logBox pre { max-height: none; height: 58vh; }
 textarea { width: 100%; height: 170px; resize: vertical; color: inherit; font: 12px/1.6 var(--mono); }
@@ -199,7 +203,15 @@ a { color: var(--sky); }
 <dialog class="panel" id="serversBox" aria-labelledby="serversTitle">
   <div class="row"><h2 class="grow" id="serversTitle">Servers</h2><button id="serversClose">Close</button></div>
   <ul id="servers"></ul>
-  <button id="serverAdd" style="margin-top:14px">Add a server</button>
+  <div id="jobBox" hidden style="margin-top:14px"><p id="jobText" role="status"></p>
+    <div class="row" style="margin-top:8px"><progress id="jobBar" class="grow" max="100" aria-label="Progress"></progress><button class="small danger" id="jobCancel">Cancel</button></div></div>
+  <div class="row" style="margin-top:14px"><button id="serverAdd">Add a server</button><button id="installOpen">Install a new server</button></div>
+  <form id="installForm" hidden>
+    <p class="dim">Downloads the Arma Reforger server from Steam, about 12 GB, without needing a Steam account. It isn't started by itself.</p>
+    <label>Server name<input type="text" name="name" required maxlength="100" value="My Arma server"></label>
+    <label>Folder<input type="text" name="dir" required><span class="dim">An empty or new folder.</span></label>
+    <div class="row"><button class="main" id="installGo">Install</button><button type="button" id="installCancel">Close</button></div>
+  </form>
   <form id="serverForm" hidden>
     <p class="dim" id="serverHint"></p>
     <label>Server folder<input type="text" name="dir" required placeholder="/home/you/reforger-server or C:\ReforgerServer"><span class="dim">The folder with the ArmaReforgerServer program.</span></label>
@@ -232,6 +244,9 @@ a { color: var(--sky); }
     <div class="row" style="margin-top:22px"><h2 class="grow">Bans</h2><button id="showBans">Show bans</button></div>
     <ul id="bans"></ul>
   </div>
+  <div class="row" style="margin-top:22px"><h2 class="grow">Player history</h2><input type="search" id="historyFind" placeholder="Find a player" aria-label="Find a player" hidden><button id="showHistory">Show history</button></div>
+  <p class="dim" id="historyNote" style="margin-top:8px" hidden></p>
+  <ul id="history"></ul>
 </dialog>
 <dialog class="panel" id="shareBox" aria-labelledby="shareTitle">
   <div class="row"><h2 class="grow" id="shareTitle">Share the mod list</h2><button id="shareClose">Close</button></div>
@@ -364,7 +379,7 @@ function openServer(id) { localStorage.server = id; location.reload(); }
 function editServer(s) {
   const f = $("serverForm");
   f.reset(); f.hidden = false; f.dataset.id = s?.id || "";
-  $("serverHint").textContent = s ? `Changing ${s.name || s.dir}` : "The server must already be installed on this computer and have a config file. Hosting from the game's menu instead? Just start hosting, and the LAN game opens here by itself.";
+  $("serverHint").textContent = s ? `Changing ${s.name || s.dir}` : "The server must already be installed on this computer and have a config file. No server yet? Press Install a new server. Hosting from the game's menu instead? Just start hosting, and the LAN game opens here by itself.";
   for (const k of ["dir", "config", "profile", "args"]) f.elements[k].value = s ? s[k] : k === "args" ? "-maxFPS 60" : "";
   f.elements.dir.focus();
 }
@@ -373,6 +388,7 @@ function drawServers() {
     el("div", { className: "grow" }, el("div", { textContent: (s.name || "Config can't be read") + (s.running ? " · running" : "") }), el("div", { className: "uid", textContent: s.config || "Hosted from the game on this computer" })),
     el("button", { textContent: s.id === server ? "Open now" : "Open", disabled: s.id === server, onclick: () => openServer(s.id) }),
     ...(s.id === "lan" ? [] : [el("button", { textContent: "Edit", onclick: () => editServer(s) }),
+    el("button", { textContent: "Update", title: s.running ? "Stop the server first" : "Get the newest version from Steam", disabled: s.running || job.running, onclick: () => startJob("job/update?server=" + s.id, {}) }),
     el("button", { className: "danger", textContent: "Remove", onclick: async () => {
       if (!confirm(`Remove ${s.name || s.dir} from this list? Its files stay, and it keeps running if it is on.`)) return;
       try { await api("servers/forget", { id: s.id }); if (s.id === server) return openServer(""); await loadServers(); } catch (e) { toast(e.message); }
@@ -389,7 +405,36 @@ $("lanBox").ontoggle = () => api("lan").then(r => $("lanOptions").value = r.opti
 $("lanCopy").onclick = () => copy($("lanOptions").value, $("lanOptions"));
 $("serversOpen").onclick = () => { $("serverForm").hidden = !!servers.length; $("serversBox").showModal(); loadServers().catch(e => toast(e.message)); };
 $("serversClose").onclick = () => $("serversBox").close();
-$("serverAdd").onclick = () => editServer();
+$("serverAdd").onclick = () => { $("installForm").hidden = true; editServer(); };
+
+// ---- install and update the Arma server ----
+let job = {}, jobTimer;
+async function watchJob() {
+  clearTimeout(jobTimer);
+  const was = job.running;
+  job = await api("job").catch(() => job);
+  $("jobBox").hidden = !job.running && !job.text && !job.error;
+  $("jobText").textContent = job.error || job.text + (job.running && job.percent != null ? ` (${Math.floor(job.percent)}%)` : "");
+  $("jobText").className = job.error ? "bad" : "";
+  $("jobBar").hidden = $("jobCancel").hidden = !job.running;
+  if (job.percent == null) $("jobBar").removeAttribute("value"); else $("jobBar").value = job.percent;
+  $("installOpen").disabled = $("installGo").disabled = !!job.running;
+  if (was !== job.running) drawServers();
+  if (was && !job.running && job.server) {
+    toast(job.text);
+    if (job.server !== server && $("installForm").dataset.mine) return openServer(job.server);
+    loadServers().catch(() => {});
+  }
+  if (job.running) jobTimer = setTimeout(watchJob, 1000);
+}
+async function startJob(path, body) {
+  try { await api(path, body); job.running = true; $("installForm").hidden = true; } catch (e) { toast(e.message); }
+  watchJob();
+}
+$("installOpen").onclick = () => { $("serverForm").hidden = true; $("installForm").hidden = false; const dir = $("installForm").elements.dir; dir.value ||= job.folder || ""; $("installForm").elements.name.focus(); };
+$("installCancel").onclick = () => $("installForm").hidden = true;
+$("installForm").onsubmit = e => { e.preventDefault(); e.target.dataset.mine = "1"; const f = e.target.elements; startJob("job/install", { name: f.name.value, dir: f.dir.value }); };
+$("jobCancel").onclick = () => confirm("Cancel? What was downloaded is kept.") && api("job/cancel", {}).then(watchJob, e => toast(e.message));
 $("serverCancel").onclick = () => $("serverForm").hidden = true;
 $("serverForm").onsubmit = async e => {
   e.preventDefault();
@@ -410,7 +455,7 @@ async function drawAdmin() {
     try { list = (await admin("players")).players; note = list.length ? "" : "Nobody is online."; } catch (e) { note = e.message; }
   }
   $("adminNote").textContent = note; $("adminNote").hidden = !note;
-  $("showBans").disabled = !state.running; $("banOptions").hidden = !list.length;
+  $("showBans").disabled = !state.running; $("banOptions").hidden = !list.length && !(history && state.running);
   const key = JSON.stringify(list);
   if (key !== playersKey) {
     playersKey = key;
@@ -445,6 +490,32 @@ async function showBans() {
   $("showBans").disabled = !state.running;
 }
 $("showBans").onclick = showBans;
+let history = null;
+const long = s => s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor(s / 60) % 60} min` : `${Math.floor(s / 60)} min`;
+function drawHistory() {
+  const q = $("historyFind").value.toLowerCase(), hits = history.filter(p => `${p.name} ${p.uid}`.toLowerCase().includes(q)), can = state.running && state.admin;
+  $("history").replaceChildren(...hits.slice(0, 200).map(p => el("li", { className: "row" },
+    el("details", { className: "grow" }, el("summary", {}, el("span", { textContent: p.name }),
+      el("div", { className: "dim", textContent: `${p.online ? "Online now" : `Last came ${p.last}`} · ${plural(p.count, "visit")} · ${long(p.seconds)} in total` })),
+      el("div", { className: "uid", textContent: p.uid || "The log has no ID for this player" }),
+      ...p.visits.map(v => el("div", { className: "dim", textContent: `${v.from}, ${long(v.seconds)}` }))),
+    ...(p.uid ? [el("button", { className: "danger", textContent: "Ban", disabled: !can, title: can ? "" : "Needs a running server with admin controls on", onclick: () => {
+      const time = $("banFor").selectedOptions[0].textContent.toLowerCase();
+      if (confirm(`Ban ${p.name} (${time})?`)) punish("ban", p, { seconds: +$("banFor").value, reason: $("banWhy").value });
+    } })] : []))));
+}
+$("showHistory").onclick = async () => {
+  $("showHistory").disabled = true;
+  try {
+    const r = await api("history");
+    history = r.players; $("showHistory").textContent = "Refresh";
+    $("historyFind").hidden = history.length < 6; $("historyNote").hidden = false;
+    $("historyNote").textContent = history.length ? `${plural(history.length, "player")} in the last ${plural(r.runs, "run")}, from the server's logs.` : "Nobody in the logs yet.";
+    drawHistory(); drawAdmin();
+  } catch (e) { toast(e.message); }
+  $("showHistory").disabled = false;
+};
+$("historyFind").oninput = drawHistory;
 $("admin").onclick = () => { $("adminBox").showModal(); drawAdmin(); };
 $("adminClose").onclick = () => $("adminBox").close();
 $("adminEnable").onclick = async () => {
@@ -819,7 +890,8 @@ checkPanel(); setInterval(checkPanel, 36e5);
     if (!servers.length) {
       $("status").textContent = "No server yet"; $("admin").hidden = true;
       drawServers(); $("serversBox").showModal();
-      setInterval(async () => { await loadServers().catch(() => {}); if (servers.length && !$("serverForm").elements.dir.value) openServer(servers[0].id); }, 3000);
+      setInterval(async () => { await loadServers().catch(() => {}); if (servers.length && !job.running && !$("serverForm").elements.dir.value) openServer(servers[0].id); }, 3000);
+      watchJob();
       return editServer();
     }
     if (!servers.some(s => s.id === server)) server = localStorage.server = servers[0].id;
@@ -827,6 +899,7 @@ checkPanel(); setInterval(checkPanel, 36e5);
   const lan = server === "lan";
   document.querySelector(".app").classList.toggle("lan", lan); drawServers();
   if (!lan) loadConfig().catch(e => toast(e.message));
+  watchJob();
   (async function loop() { if (!document.hidden) await poll(); pollTimer = setTimeout(loop, 3000); })();
 })();
 </script>

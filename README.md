@@ -12,14 +12,15 @@ server and opens in your browser.
 - **Automation:** start the server again after a crash, restart it at set times (also only once nobody is playing), and post to Discord when it starts, stops or crashes.
 - **Share mod lists:** copy yours as text, or paste a friend's and see what changes first.
 - **Full log:** follow it live, search it, or show only the errors.
-- **Admin:** list, kick, ban and unban players.
+- **Admin:** list, kick, ban and unban players, also ones who already left. The player history shows who played, when and for how long.
+- **Install and update:** get the Arma server from Steam, and update it with one button.
 - **Several servers:** switch between them, also when they share one folder and only the config differs.
 - **LAN games (beta):** host from the game's own menu and the game shows up in Commander by itself, see [below](#lan-games-beta).
 - **Updates itself:** asks when a new version is out, checks its SHA-256, installs it and restarts. Servers keep running.
 
 ## Install
 
-You need a Reforger server that already has a config file, or the game itself for LAN games.
+You need a Reforger server that already has a config file, or the game itself for LAN games. No server yet? Commander can install one, see [below](#install-an-arma-server).
 
 ### Windows 10 or 11
 
@@ -52,6 +53,16 @@ Install [Rust](https://rustup.rs), then run `cargo build --release`. On Linux, `
 
 Commander looks for a server in `reforger-server` and `arma-reforger-server` in your home folder, and in the Steam library.
 If yours is elsewhere, type its folder in. To close Commander, press **Quit** at the bottom of the page.
+
+## Install an Arma server
+
+Open **Servers > Install a new server** in Commander and pick an empty folder. It downloads the server from Steam (about 12 GB) with
+Valve's own tool, SteamCMD, which Commander keeps in its settings folder. You don't need a Steam account. You can cancel, and go on later.
+
+To update a server, stop it and press **Update** next to it in **Servers**. Servers in your Steam library are updated by Steam itself.
+For players outside your network you still have to open the server's port (2001 UDP by default) in your router.
+
+On Linux, SteamCMD needs 32-bit libraries: `lib32gcc-s1` on Debian and Ubuntu, `lib32-gcc-libs` on Arch.
 
 ## LAN games (beta)
 

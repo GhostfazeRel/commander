@@ -62,6 +62,8 @@ class Hub(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         data = new.read_bytes()
+        if self.path.startswith("/client/installer/"):
+            data = (tmp / self.path.rsplit("/", 1)[1]).read_bytes()
         if "/repos/" in self.path:
             arch = {"AMD64": "x86_64", "arm64": "aarch64"}.get(platform.machine(), platform.machine())
             name = f"commander-{'windows' if WINDOWS else 'linux'}-{arch}{EXE}"
@@ -152,6 +154,7 @@ def lan_game():
         assert call("admin" + lan, {"action": "players"})["players"] == [{"uid": GREG, "name": "Greg"}]
         call("admin" + lan, {"action": "kick", "uid": GREG})
         assert commands[-1] == "kick 7", commands
+        assert [(p["name"], p["online"]) for p in call("history" + lan)["players"]] == [("Greg", True)]
         log.write_text(hosting + "10:05:00.000 ENGINE       : Game destroyed.\n")
         until("LAN game goes away when hosting stops", lambda: not listed())
         assert not call("state" + lan)["running"] and call("log" + lan)["run"], "its log stays readable"
@@ -162,6 +165,64 @@ def lan_game():
     finally:
         playing.kill()
     print("ok: LAN game", flush=True)
+
+
+STEAM_TOOL = """use std::{env, fs, io::Write, path::Path, thread::sleep, time::Duration};
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    assert!(args.windows(2).any(|a| a == ["+app_update", "1874900"]) && args.windows(2).any(|a| a == ["+login", "anonymous"]));
+    let dir = Path::new(&args[args.iter().position(|a| a == "+force_install_dir").unwrap() + 1]);
+    let program = format!("ArmaReforgerServer{}", env::consts::EXE_SUFFIX);
+    let here = env::current_exe().unwrap().with_file_name(&program);
+    if !here.with_file_name("ready").exists() { fs::write(here.with_file_name("ready"), "").unwrap(); return println!("[  0%] Downloading update (0 of 1 KB)..."); }
+    if dir.join(&program).exists() { return println!("Success! App '1874900' already up to date."); }
+    fs::create_dir_all(dir.join("steamapps")).unwrap();
+    for i in 0..if dir.join("steamapps/half").exists() { 2 } else { 300 } {
+        println!(" Update state (0x61) downloading, progress: {i}.50 ({i}000000000 / 12000000000)");
+        std::io::stdout().flush().unwrap();
+        fs::write(dir.join("steamapps/half"), "").unwrap();
+        sleep(Duration::from_millis(200));
+    }
+    fs::copy(here, dir.join(&program)).unwrap();
+    println!("Success! App '1874900' fully installed.");
+}"""
+
+
+def install():
+    source = tmp / "steam_tool"
+    source.mkdir()
+    (tmp / "steam_tool.rs").write_text(STEAM_TOOL)
+    subprocess.run(["rustc", "-o", source / f"steamcmd{EXE}", tmp / "steam_tool.rs"], check=True)
+    shutil.copy(folder / f"ArmaReforgerServer{EXE}", source)
+    if not WINDOWS:
+        (source / "steamcmd.sh").write_text('#!/bin/sh\n"$(dirname "$0")/steamcmd" "$@"\n')
+        (source / "steamcmd.sh").chmod(0o755)
+    shutil.make_archive(str(tmp / ("steamcmd" if WINDOWS else "steamcmd_linux")), "zip" if WINDOWS else "gztar", source)
+
+    target, job = tmp / "new server", lambda: call("job")
+    call("job/install", {"dir": str(folder), "name": "x"}, fails="already a server")
+    call("job/install", {"dir": str(source), "name": "x"}, fails="other files")
+    call("job/install", {"dir": str(target), "name": "Fresh"})
+    until("installation shows its progress", lambda: job()["running"] and "of 12.0 GB" in job()["text"] and job()["percent"])
+    call("job/update" + server, {}, fails="being installed")
+    call("quit", {}, fails="being installed")
+    call("job/cancel", {})
+    until("installation can be cancelled", lambda: not job()["running"] and "Cancelled" in job()["text"] and not job()["error"])
+    time.sleep(0.5)
+    assert not (target / "config.json").exists() and not (target / f"ArmaReforgerServer{EXE}").exists()
+    call("job/install", {"dir": str(target), "name": "Fresh"})
+    until("installation goes on and finishes", lambda: not job()["running"] and job()["server"])
+    fresh = "?server=" + job()["server"]
+    made = json.loads((target / "config.json").read_text())
+    assert made["game"]["name"] == "Fresh" and made["bindPort"] == 2002 and call("state" + fresh)["scenario"] == "Game Master Everon", made
+    call("start" + fresh, {})
+    until("installed server starts", lambda: call("state" + fresh)["running"])
+    call("job/update" + fresh, {}, fails="Stop the server first")
+    call("stop" + fresh, {})
+    until("installed server stops", lambda: not call("state" + fresh)["running"])
+    call("job/update" + fresh, {})
+    until("update finds nothing new", lambda: "already up to date" in job()["text"])
+    call("servers/forget", {"id": job()["server"]})
 
 
 def automation():
@@ -313,6 +374,7 @@ try:
     until("server stopped before the automation test", lambda: not state()["running"])
     automation()
     call("start" + server, {})
+    install()
     call("restart" + server, {})
     until("server restarted", lambda: state()["running"] and state()["uptime"] < 10)
 

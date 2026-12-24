@@ -5,9 +5,9 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -44,6 +44,13 @@ const DISCORD: &str = match TEST_GITHUB {
     Some(url) => url,
     None => "https://discord.com",
 };
+/// Where Valve keeps SteamCMD, the tool that installs dedicated servers without a Steam account.
+const STEAM: &str = match TEST_GITHUB {
+    Some(url) => url,
+    None => "https://steamcdn-a.akamaihd.net",
+};
+/// The Arma Reforger server on Steam.
+const SERVER_APP: &str = "1874900";
 const WORKSHOP: &str = "https://reforger.armaplatform.com/workshop";
 const PAGE: &str = include_str!("index.html");
 const SERVER: &str = "ArmaReforgerServer";
@@ -55,6 +62,10 @@ const NUMBERS: [(&str, u64, u64, u64); 3] =
     [("maxPlayers", 1, 128, 64), ("serverMaxViewDistance", 500, 10000, 1600), ("networkViewDistance", 500, 5000, 1500)];
 /// Settings that are on or off, with what the server uses when they are missing.
 const SWITCHES: [(&str, bool); 3] = [("visible", true), ("battlEye", true), ("disableThirdPerson", false)];
+/// How many runs the player history looks back.
+const HISTORY_RUNS: usize = 100;
+/// The server folder that is being installed or updated. Nothing may start from it then.
+static BUSY_FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// The preset that is always there, and its scenario, which comes with the server.
 const NO_MODS: &str = "No mods";
 const NO_MODS_SCENARIO: &str = "{59AD59368755F41A}Missions/21_GM_Eden.conf";
@@ -1062,6 +1073,10 @@ impl Panel {
     }
 
     fn spawn(&self) -> Res<Value> {
+        let busy = BUSY_FOLDER.lock().unwrap(); // held until the end, so an update can't begin while we start
+        if busy.as_ref() == Some(&self.dir) {
+            return Err((409, "The server is being updated. Start it when that is done.".into()));
+        }
         if self.find().is_some() {
             return Err((409, "The server is already running.".into()));
         }
@@ -1341,6 +1356,39 @@ impl Panel {
             .collect();
         out.sort_unstable_by(|a, b| b.cmp(a));
         out
+    }
+
+    /// Everyone who played in the last runs, newest first, from the logs. Times are this computer's own.
+    fn history(&self) -> Res<Value> {
+        let running = self.find();
+        let mut people: HashMap<String, Value> = HashMap::new();
+        for (i, run) in self.runs().iter().take(HISTORY_RUNS).enumerate() {
+            let Some(start) = run_start(run) else { continue };
+            let path = self.log_path(run);
+            let live = i == 0 && running.as_ref().is_some_and(|p| mtime(&path) >= p.started);
+            let (visits, end) = visits(&read_lossy(&path), start);
+            for v in visits.into_iter().rev() {
+                let key = if v.uid.is_empty() { v.name.clone() } else { v.uid.clone() };
+                let online = live && v.to.is_none();
+                let seconds = v.to.unwrap_or(end) - v.from;
+                let day = stamp(v.from.max(0) as u64);
+                let from = format!("{}-{}-{} {}:{}", &day[..4], &day[4..6], &day[6..8], &day[9..11], &day[11..13]);
+                let known = people.entry(key).or_insert_with(|| {
+                    json!({"uid": v.uid, "name": v.name, "last": from, "order": v.from, "online": false, "seconds": 0, "count": 0, "visits": []})
+                });
+                known["seconds"] = json!(known["seconds"].as_i64().unwrap_or(0) + seconds);
+                known["count"] = json!(known["count"].as_u64().unwrap_or(0) + 1);
+                if online {
+                    known["online"] = json!(true);
+                }
+                if let Some(list) = known["visits"].as_array_mut().filter(|l| l.len() < 20) {
+                    list.push(json!({"from": from, "seconds": seconds}));
+                }
+            }
+        }
+        let mut list: Vec<_> = people.into_values().collect();
+        list.sort_by_key(|p| std::cmp::Reverse((p["online"].as_bool(), p["order"].as_i64())));
+        Ok(json!({"players": list, "runs": self.runs().len().min(HISTORY_RUNS)}))
     }
 
     fn log_path(&self, run: &str) -> PathBuf {
@@ -1637,31 +1685,95 @@ fn clock(line: &str) -> Option<f64> {
     Some(parts.next()?? * 3600.0 + parts.next()?? * 60.0 + parts.next()??)
 }
 
-fn players(log: &str) -> Vec<String> {
-    let mut names: HashMap<u32, &str> = HashMap::new();
-    let mut online = BTreeSet::new();
+/// One stay of a player on the server, in seconds of this computer's own time.
+#[derive(Debug, PartialEq)]
+struct Visit {
+    id: u32,
+    uid: String,
+    name: String,
+    from: i64,
+    /// None if the log ends before they left.
+    to: Option<i64>,
+}
+
+/// When a run began, from its folder name: logs_2026-11-28_20-39-32
+fn run_start(run: &str) -> Option<i64> {
+    let n: Vec<i64> = run.strip_prefix("logs_")?.split(['_', '-']).map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let [y, m, d, hour, minute, second] = n[..] else { return None };
+    // Date to days: http://howardhinnant.github.io/date_algorithms.html#days_from_civil
+    let y = if m <= 2 { y - 1 } else { y };
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some(days * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+/// All stays in a log that begins at `start`, in the order they began, and the time of its last line.
+fn visits(log: &str, start: i64) -> (Vec<Visit>, i64) {
+    let mut people: HashMap<u32, (&str, &str)> = HashMap::new(); // connection -> player id, name
+    let mut out: Vec<Visit> = vec![];
+    let mut now = start;
     for line in log.lines() {
+        if let Some(clock) = clock(line) {
+            // Lines only have a time of day. A big step back is midnight; small ones are lines out of order.
+            let mut then = now - now.rem_euclid(86400) + clock as i64;
+            if then + 43200 < now {
+                then += 86400;
+            }
+            now = now.max(then);
+        }
+        let begin = |id: u32, out: &mut Vec<Visit>| {
+            if !out.iter().any(|v| v.id == id && v.to.is_none()) {
+                out.push(Visit { id, uid: String::new(), name: String::new(), from: now, to: None });
+            }
+        };
         if let Some((_, rest)) = line.split_once(": Authenticated player: rplIdentity=0x") {
             let id = rest.split(' ').next().and_then(|h| u32::from_str_radix(h, 16).ok());
-            if let (Some(id), Some((_, name))) = (id, rest.split_once(" name=")) {
-                names.insert(id, name);
+            if let (Some(id), Some((head, name))) = (id, rest.split_once(" name=")) {
+                people.insert(id, (head.split_once("identityId=").map_or("", |u| u.1), name));
             }
         } else if let Some((_, rest)) = line.split_once(": ### Connecting player: connectionID=") {
             if let Some((id, name)) = rest.split_once(", Name=")
                 && let Ok(id) = id.parse::<u32>()
             {
-                online.insert(id);
+                begin(id, &mut out);
                 if !name.is_empty() {
-                    names.insert(id, name);
+                    people.entry(id).or_default().1 = name;
                 }
             }
         } else if let Some((_, id)) = line.split_once(": Player connected: connectionID=") {
-            online.extend(id.trim().parse::<u32>());
-        } else if let Some((_, id)) = line.split_once(": Player disconnected: connectionID=") {
-            id.trim().parse::<u32>().map(|id| online.remove(&id)).ok();
+            if let Ok(id) = id.trim().parse() {
+                begin(id, &mut out);
+            }
+        } else if let Some((_, id)) = line.split_once(": Player disconnected: connectionID=")
+            && let Ok(id) = id.trim().parse::<u32>()
+        {
+            let who = people.remove(&id); // the next player can get the same number
+            if let Some(v) = out.iter_mut().find(|v| v.id == id && v.to.is_none()) {
+                v.to = Some(now);
+                (v.uid, v.name) = who.map_or(("".into(), "".into()), |(uid, name)| (uid.into(), name.into()));
+            }
         }
     }
-    online.iter().map(|id| names.get(id).unwrap_or(&"Unknown player").to_string()).collect()
+    for v in &mut out {
+        if v.to.is_none()
+            && let Some((uid, name)) = people.get(&v.id)
+        {
+            (v.uid, v.name) = (uid.to_string(), name.to_string());
+        }
+        if v.name.is_empty() {
+            v.name = "Unknown player".into();
+        }
+    }
+    (out, now)
+}
+
+/// Names of the players who are online at the end of a log.
+fn players(log: &str) -> Vec<String> {
+    let mut online = visits(log, 0).0;
+    online.retain(|v| v.to.is_none());
+    online.sort_by_key(|v| v.id);
+    online.into_iter().map(|v| v.name).collect()
 }
 
 // ---------- server list ----------
@@ -1676,11 +1788,25 @@ struct App {
     broken: Option<String>,
     /// When we last looked for a new panel version, and what we found.
     update: Mutex<Option<(Instant, Value)>>,
+    job: Mutex<Job>,
+}
+
+/// The installation or update of an Arma server that runs now or ran last.
+#[derive(Default)]
+struct Job {
+    running: bool,
+    cancelled: bool,
+    text: String,
+    percent: Option<f64>,
+    error: String,
+    /// Id of the server, once it is done.
+    server: String,
+    pid: Option<u32>,
 }
 
 impl App {
     fn load(port: u16, file: PathBuf, usual_places: &[PathBuf]) -> App {
-        let mut app = App { port, file, servers: Mutex::new(vec![]), lan: Mutex::new(None), broken: None, update: Mutex::new(None) };
+        let mut app = App { port, file, servers: Mutex::new(vec![]), lan: Mutex::new(None), broken: None, update: Mutex::new(None), job: Mutex::default() };
         let list: Res<Vec<Panel>> = match fs::read_to_string(&app.file) {
             Ok(text) => match serde_json::from_str::<Vec<Value>>(&text) {
                 Ok(entries) => entries.iter().map(Panel::new).collect(),
@@ -1843,6 +1969,224 @@ impl App {
     }
 }
 
+// ---------- install and update Arma servers ----------
+
+/// What a line of SteamCMD's output means for the person waiting: a text, and how far it is.
+fn steam_progress(line: &str) -> Option<(String, Option<f64>)> {
+    if let Some((_, rest)) = line.split_once("Update state (") {
+        let (what, rest) = rest.split_once(") ")?.1.split_once(", progress: ")?;
+        let (percent, bytes) = rest.split_once(" (")?;
+        let (done, all) = bytes.trim_end_matches(')').split_once(" / ")?;
+        let gb = |b: &str| b.trim().parse::<f64>().ok().map(|b| b / 1e9);
+        let mut text = what.get(..1)?.to_uppercase() + what.get(1..)?;
+        if let (Some(done), Some(all)) = (gb(done), gb(all).filter(|a| *a > 0.0)) {
+            text += &format!(", {done:.1} of {all:.1} GB");
+        }
+        return Some((text, percent.parse().ok()));
+    }
+    let prepares = line.contains("Downloading update") || line.contains("Extracting") || line.contains("Loading Steam API");
+    prepares.then(|| ("Getting Steam's server tool ready".into(), None))
+}
+
+/// Whether any Arma server runs from this folder, listed in Commander or not.
+fn runs_from(dir: &Path) -> bool {
+    let Ok(dir) = fs::canonicalize(dir) else { return false };
+    processes().processes().values().any(|p| {
+        let Some(program) = p.cmd().first().map(Path::new) else { return false };
+        let program = p.cwd().unwrap_or(&dir).join(program);
+        program.file_name().is_some_and(|n| n.to_string_lossy().starts_with(SERVER))
+            && fs::canonicalize(&program).is_ok_and(|p| p.parent() == Some(&dir))
+    })
+}
+
+impl App {
+    fn job(&self) -> Value {
+        let j = self.job.lock().unwrap();
+        let folder = home().join("arma-reforger-server");
+        json!({"running": j.running, "text": j.text, "percent": j.percent, "error": j.error, "server": j.server, "folder": folder})
+    }
+
+    fn no_job(&self) -> Res<()> {
+        match self.job.lock().unwrap().running {
+            true => Err((409, "An Arma server is being installed or updated. Wait for it, or cancel it first.".into())),
+            false => Ok(()),
+        }
+    }
+
+    /// Install a server into an empty folder, give it a config and add it to the list.
+    fn install_server(self: &Arc<Self>, body: &Value) -> Res<Value> {
+        self.list()?;
+        let Some(dir) = typed_path(&body["dir"]) else { return bad("The server folder must be a full path.") };
+        let name = body["name"].as_str().unwrap_or("").trim().to_string();
+        if name.is_empty() || name.chars().count() > 100 || name.contains(char::is_control) {
+            return bad("The server name must have 1 to 100 letters.");
+        }
+        if dir.join("config.json").exists() {
+            return bad("There is already a server in that folder. Use \"Add a server\" for it.");
+        }
+        // A cancelled installation leaves its "steamapps" folder, and can go on from there.
+        if fs::read_dir(&dir).is_ok_and(|mut files| files.next().is_some()) && !dir.join("steamapps").is_dir() {
+            return bad("There are other files in that folder. Pick an empty or new one.");
+        }
+        if in_steam_library(&dir) {
+            return bad("Pick a folder outside your Steam library.");
+        }
+        fs::create_dir_all(&dir).map_err(fail("Can't make that folder"))?;
+        let folder = dir.clone();
+        self.start_job(dir, move |app| {
+            let used: Vec<_> = app.servers.lock().unwrap().iter().filter_map(|p| p.read_config().ok()).map(|(c, _)| c["bindPort"].as_u64().unwrap_or(2001)).collect();
+            let port = (2001..3000).find(|p| !used.contains(p)).unwrap_or(2001);
+            let config = json!({"bindAddress": "", "bindPort": port, "publicAddress": "", "publicPort": port,
+                "game": {"name": name, "password": "", "scenarioId": NO_MODS_SCENARIO, "maxPlayers": 32, "visible": true,
+                    "gameProperties": {"battlEye": true}, "mods": []}});
+            let path = folder.join("config.json");
+            if !path.exists() {
+                write_atomic(&path, &to_text(&config)).map_err(fail("Can't write the server config"))?;
+            }
+            Ok(app.put(&json!({"dir": folder}))?["id"].as_str().unwrap_or("").to_string())
+        })
+    }
+
+    fn update_server(self: &Arc<Self>, panel: &Panel) -> Res<Value> {
+        if in_steam_library(&panel.dir) {
+            return bad("This server is in your Steam library, so Steam updates it. Look for Arma Reforger Server there.");
+        }
+        let id = panel.id();
+        self.start_job(panel.dir.clone(), move |_| Ok(id))
+    }
+
+    /// Let Steam bring the folder up to date in the background, then call `done`, which gives the server's id.
+    fn start_job(self: &Arc<Self>, dir: PathBuf, done: impl FnOnce(&App) -> Res<String> + Send + 'static) -> Res<Value> {
+        self.no_job()?;
+        let mut busy = BUSY_FOLDER.lock().unwrap();
+        if busy.is_some() {
+            return Err((409, "Another installation is still running.".into()));
+        }
+        if runs_from(&dir) {
+            return Err((409, "Stop the server first.".into()));
+        }
+        *busy = Some(dir.clone());
+        *self.job.lock().unwrap() = Job { running: true, text: "Getting Steam's server tool ready".into(), ..Job::default() };
+        let app = self.clone();
+        thread::spawn(move || {
+            let result = app.steam(&dir);
+            *BUSY_FOLDER.lock().unwrap() = None;
+            let result = result.and_then(|text| Ok((text, done(&app)?)));
+            let mut job = app.job.lock().unwrap();
+            (job.running, job.pid, job.percent) = (false, None, None);
+            match result {
+                Ok((text, server)) => (job.text, job.server) = (text, server),
+                Err(_) if job.cancelled => job.text = "Cancelled. What was downloaded is kept, so it can go on later.".into(),
+                Err((_, e)) => (job.text, job.error) = (String::new(), e),
+            }
+        });
+        Ok(json!({"ok": true}))
+    }
+
+    fn cancel_job(&self) -> Res<Value> {
+        let mut job = self.job.lock().unwrap();
+        if !job.running {
+            return bad("Nothing is being installed.");
+        }
+        job.cancelled = true;
+        if let Some(pid) = job.pid {
+            stop_tree(pid);
+        }
+        Ok(json!({"ok": true}))
+    }
+
+    /// Install or update the Arma server in `dir` with SteamCMD. Commander keeps its own copy, apart from the person's Steam.
+    fn steam(&self, dir: &Path) -> Res<String> {
+        let folder = self.file.with_file_name("steamcmd");
+        let program = folder.join(if cfg!(windows) { "steamcmd.exe" } else { "steamcmd.sh" });
+        if !program.is_file() {
+            let archive = if cfg!(windows) { "steamcmd.zip" } else { "steamcmd_linux.tar.gz" };
+            fs::create_dir_all(&folder).map_err(fail("Can't make a folder for Steam's server tool"))?;
+            let file = folder.join(archive);
+            let to = file.to_string_lossy();
+            let _ = fs::remove_file(&file);
+            curl(&["-f", "--max-time", "120", "-o", &to], &[format!("{STEAM}/client/installer/{archive}")]);
+            // Windows has its own tar, which can also open zip files. Another one may come first in the path.
+            let tar = env::var_os("SystemRoot").map_or("tar".into(), |w| PathBuf::from(w).join("System32").join("tar.exe"));
+            let unpacked = file.is_file() && tool(tar).arg("-xf").arg(&file).arg("-C").arg(&folder).output().is_ok_and(|o| o.status.success());
+            let _ = fs::remove_file(&file);
+            if !unpacked || !program.is_file() {
+                let _ = fs::remove_file(&program);
+                return Err((502, "Couldn't get Steam's server tool. Check your internet connection and try again.".into()));
+            }
+        }
+        // The first run updates the tool itself, and can end there.
+        for first in [true, false] {
+            let mut c = tool(&program);
+            #[cfg(unix)]
+            {
+                std::os::unix::process::CommandExt::process_group(&mut c, 0); // so that cancelling ends all of it
+                c.env("HOME", &folder);
+            }
+            c.args(["+@ShutdownOnFailedCommand", "1", "+@NoPromptForPassword", "1", "+force_install_dir"]).arg(dir);
+            c.args(["+login", "anonymous", "+app_update", SERVER_APP, "+quit"]);
+            c.current_dir(&folder).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+            let mut child = {
+                let mut job = self.job.lock().unwrap();
+                if job.cancelled {
+                    return bad("Cancelled.");
+                }
+                let child = c.spawn().map_err(fail("Can't start Steam's server tool"))?;
+                job.pid = Some(child.id());
+                child
+            };
+            let (mut worked, mut said) = (false, String::new());
+            let output = child.stdout.take().expect("stdout is piped");
+            for line in std::io::BufReader::new(output).split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&line);
+                let line = line.rsplit('\r').find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+                if let Some((text, percent)) = steam_progress(line) {
+                    worked |= percent.is_some();
+                    let mut job = self.job.lock().unwrap();
+                    (job.text, job.percent) = (text, percent);
+                }
+                if line.starts_with("Success!") && line.contains(SERVER_APP) || line.to_lowercase().contains("error!") {
+                    said = line.to_string();
+                }
+            }
+            let _ = child.wait();
+            self.job.lock().unwrap().pid = None;
+            if said.starts_with("Success!") {
+                if !server_program(dir).is_file() {
+                    return Err((500, format!("Steam says it is done, but there is no {SERVER} in the folder.")));
+                }
+                return Ok(if said.contains("already up to date") { "The server is already up to date." } else { "The server is up to date now." }.into());
+            }
+            if said.is_empty() && !worked && first {
+                continue;
+            }
+            let why = match said.as_str() {
+                e if e.contains("0x202") => "There is not enough space on the disk. It needs about 12 GB.".into(),
+                "" if worked => "Steam's server tool stopped before it was done. Try again, it goes on where it was.".into(),
+                "" if cfg!(windows) => "Steam's server tool didn't work. Try again later.".into(),
+                "" => "Steam's server tool couldn't start. It needs 32-bit libraries: lib32gcc-s1 on Debian and Ubuntu, lib32-gcc-libs on Arch.".into(),
+                e => format!("Steam says: {e}"),
+            };
+            return Err((502, why));
+        }
+        unreachable!("the second try always returns")
+    }
+}
+
+/// Steam takes care of servers in its own library.
+fn in_steam_library(dir: &Path) -> bool {
+    dir.parent().is_some_and(|p| p.ends_with("steamapps/common"))
+}
+
+/// End a program that we started, and everything it started.
+fn stop_tree(pid: u32) {
+    let _ = if cfg!(windows) {
+        tool("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).output()
+    } else {
+        tool("kill").args(["-TERM", "--", &format!("-{pid}")]).output()
+    };
+}
+
 // ---------- start with the computer ----------
 
 #[cfg(not(windows))]
@@ -1983,6 +2327,7 @@ impl App {
 
     /// Download, verify and swap in the new program, then restart into it.
     fn install_update(self: &Arc<Self>) -> Res<Value> {
+        self.no_job()?;
         let _one = self.update.lock().unwrap();
         let Some(u) = find_update() else { return Err((502, "Couldn't find the update on GitHub. Try again later.".into())) };
         let program = env::current_exe().map_err(fail("Can't find Commander's own file"))?;
@@ -2007,6 +2352,7 @@ impl App {
 
     /// End Commander once config saves and server restarts are done. Arma servers keep running.
     fn quit(self: &Arc<Self>) -> Res<Value> {
+        self.no_job()?;
         let app = self.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(300)); // let the page get its answer
@@ -2068,6 +2414,8 @@ fn route(app: &Arc<App>, req: &mut Request) -> Res<Value> {
         return match path {
             "/api/servers" => app.list(),
             "/api/update" => app.update_info(),
+            "/api/job" => Ok(app.job()),
+            "/api/history" => any()?.history(),
             "/api/search" => search(param("q"), param("page")),
             "/api/lan" => app.lan_options(),
             "/api/state" => any()?.state(),
@@ -2089,6 +2437,9 @@ fn route(app: &Arc<App>, req: &mut Request) -> Res<Value> {
         "/api/servers" => app.put(&body),
         "/api/update" => app.install_update(),
         "/api/quit" => app.quit(),
+        "/api/job/install" => app.install_server(&body),
+        "/api/job/update" => app.update_server(&*panel()?),
+        "/api/job/cancel" => app.cancel_job(),
         "/api/auto" => app.set_automation(&*panel()?, &body),
         "/api/settings" => panel()?.change_settings(&body),
         "/api/presets" => panel()?.change_presets(&body),
@@ -2470,6 +2821,47 @@ mod tests {
         preset("delete", "All").unwrap();
         assert_eq!(p.list_presets().unwrap()["presets"].as_array().unwrap().len(), 1);
         fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    #[test]
+    fn remembers_players() {
+        assert_eq!(run_start("logs_1970-01-02_00-00-01"), Some(86401));
+        assert_eq!(stamp(run_start("logs_2026-02-28_23-59-00").unwrap() as u64), "20260228-235900");
+        assert!(run_start("logs_x").is_none() && run_start("logs_2026-02-28").is_none());
+
+        let start = run_start("logs_2026-02-28_23-50-00").unwrap();
+        let log = "23:50:01.000 BACKEND      : Authenticated player: rplIdentity=0x00000001 identityId=u1 name=Greg\n\
+                   23:50:10.000 NETWORK      : Player connected: connectionID=1\n\
+                   23:50:09.900  RPL          : a line out of order\n\
+                   00:10:10.000 NETWORK      : Player disconnected: connectionID=1\n\
+                   00:20:00.000 BACKEND      : Authenticated player: rplIdentity=0x00000001 identityId=u2 name=Two Words\n\
+                   00:20:00.000 NETWORK      : ### Connecting player: connectionID=1, Name=Two Words\n\
+                   00:20:05.000 NETWORK      : Player connected: connectionID=1\n\
+                   01:00:00.000  RPL          : x\n";
+        let (list, end) = visits(log, start);
+        let visit = |uid: &str, name: &str, from: i64, to: Option<i64>| Visit { id: 1, uid: uid.into(), name: name.into(), from: start + from, to: to.map(|t| start + t) };
+        assert_eq!(list, [visit("u1", "Greg", 10, Some(1210)), visit("u2", "Two Words", 1800, None)]);
+        assert_eq!((end - start, players(log)), (4200, vec!["Two Words".to_string()]));
+
+        let p = panel("history");
+        for (run, text) in [("logs_2026-02-28_23-50-00", log), ("logs_2026-03-02_10-00-00", &log.replace("23:5", "10:0").replace("00:", "11:"))] {
+            fs::create_dir_all(p.profile.join("logs").join(run)).unwrap();
+            fs::write(p.log_path(run), text).unwrap();
+        }
+        let list = p.history().unwrap()["players"].clone();
+        assert_eq!((&list[0]["name"], &list[0]["count"], &list[0]["online"], &list[1]["uid"]), (&json!("Two Words"), &json!(2), &json!(false), &json!("u1")));
+        assert_eq!(list[1]["visits"][1], json!({"from": "2026-02-28 23:50", "seconds": 1200}));
+        fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    #[test]
+    fn reads_steam_progress() {
+        let line = " Update state (0x61) downloading, progress: 28.22 (3385664062 / 11998286200)";
+        assert_eq!(steam_progress(line), Some(("Downloading, 3.4 of 12.0 GB".into(), Some(28.22))));
+        assert_eq!(steam_progress(" Update state (0x3) reconfiguring, progress: 0.00 (0 / 0)"), Some(("Reconfiguring".into(), Some(0.0))));
+        assert!(steam_progress("[  0%] Downloading update (0 of 41,429 KB)...").unwrap().1.is_none());
+        assert!(steam_progress("Update state (").is_none() && steam_progress("OK").is_none());
+        assert!(in_steam_library(Path::new("/x/steamapps/common/Arma Reforger Server")) && !in_steam_library(Path::new("/x/server")));
     }
 
     #[test]
