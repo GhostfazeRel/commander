@@ -1921,7 +1921,7 @@ impl App {
     /// Steam launch options that turn on remote admin in the game, for this PC only. "Adress" is the game's own spelling.
     fn lan_options(&self) -> Res<Value> {
         let password = self.lan_password(&self.lan.lock().unwrap())?;
-        Ok(json!({"options": format!("-rconIpAdress 127.0.0.1 -rconPort {LAN_PORT} -rconPassword {password}")}))
+        Ok(json!({"options": format!("-rconIpAdress 127.0.0.1 -rconPort {LAN_PORT} -rconPassword {password} -logStats 10000")}))
     }
 
     /// Add a server, or replace the one whose id is given. Never touches the server's own files.
