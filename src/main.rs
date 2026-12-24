@@ -2,6 +2,8 @@
 // No console window on Windows.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[allow(dead_code)] // until main uses it
+mod screens;
 mod server;
 mod theme;
 mod web;

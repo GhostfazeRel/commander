@@ -1,5 +1,6 @@
 //! The desktop window. It gets everything through `server::call`, like the page.
 
+use crate::screens::{self, Screens};
 use crate::server::{App, Res, VERSION, call};
 use crate::theme::{self, *};
 use eframe::egui::*;
@@ -47,9 +48,9 @@ struct Question {
 }
 
 #[derive(Clone, PartialEq)]
-struct Edit {
-    on: bool,
-    version: String,
+pub struct Edit {
+    pub on: bool,
+    pub version: String,
 }
 
 pub struct Window {
@@ -58,7 +59,7 @@ pub struct Window {
     /// Answers from other threads; each one changes the window when it arrives.
     send: Sender<Then>,
     answers: Receiver<Then>,
-    looking: bool,
+    pub looking: bool,
     looked: Option<Instant>,
 
     pub server: String,
@@ -66,7 +67,7 @@ pub struct Window {
     pub state: Value,
     /// Why there is no state, if there is none.
     trouble: String,
-    log: Value,
+    pub log: Value,
     /// The run that was picked; empty means the newest.
     run: String,
     stats: Value,
@@ -75,9 +76,9 @@ pub struct Window {
     stopping: Option<Instant>,
 
     pub mods: Vec<Value>,
-    rev: Value,
+    pub rev: Value,
     /// Unsaved changes by mod id.
-    edits: BTreeMap<String, Edit>,
+    pub edits: BTreeMap<String, Edit>,
     /// Newest versions on the Workshop, after a check.
     latest: Value,
     checking: bool,
@@ -86,6 +87,7 @@ pub struct Window {
     backups: Vec<Value>,
     backups_rev: Value,
 
+    pub screens: Screens,
     question: Option<Question>,
     toast: Option<(String, Instant)>,
 }
@@ -98,7 +100,7 @@ pub fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
-fn list(v: &Value) -> &[Value] {
+pub fn list(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], |a| a)
 }
 
@@ -115,7 +117,7 @@ fn newer(a: &str, b: &str) -> bool {
 }
 
 /// logs_2026-12-24_18-30-00 as a person writes it.
-fn run_name(run: &str) -> String {
+pub fn run_name(run: &str) -> String {
     let (day, time) = run.trim_start_matches("logs_").split_once('_').unwrap_or((run, ""));
     format!("{day} {}", time.replace('-', ":"))
 }
@@ -126,7 +128,7 @@ fn uptime(seconds: f64) -> String {
 }
 
 /// How long ago something was, given as unix time.
-fn ago(unix: f64) -> String {
+pub fn ago(unix: f64) -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     match (now - unix).max(0.0) as usize {
         0..60 => "Just now".into(),
@@ -137,7 +139,7 @@ fn ago(unix: f64) -> String {
 }
 
 /// What a backup would change, in words. None if it changes nothing.
-fn describe(c: &Value) -> Option<String> {
+pub fn describe(c: &Value) -> Option<String> {
     if c.is_null() {
         return Some("Not a valid server config".into());
     }
@@ -162,7 +164,7 @@ impl Window {
         let mut w = Window {
             app, ctx: ctx.clone(), send, answers, looking: false, looked: None, server, servers: vec![], state, trouble: String::new(), log, run: String::new(), stats,
             busy: String::new(), stopping: None, mods: vec![], rev: Value::Null, edits: BTreeMap::new(), latest, checking: false, saving: false, filter: String::new(),
-            backups: vec![], backups_rev: Value::Null, question: None, toast: None,
+            backups: vec![], backups_rev: Value::Null, screens: Screens::default(), question: None, toast: None,
         };
         w.look();
         w
@@ -238,7 +240,7 @@ impl Window {
         self.stats = stats.unwrap_or(Value::Null);
     }
 
-    pub fn show(&mut self, id: &str) {
+    fn show(&mut self, id: &str) {
         if self.server == id {
             return;
         }
@@ -249,6 +251,7 @@ impl Window {
         (self.mods, self.backups, self.looked) = (vec![], vec![], None);
         (self.checking, self.saving) = (false, false);
         self.edits.clear();
+        self.screens.close_for_server();
         self.load_config();
     }
 
@@ -450,23 +453,34 @@ impl Window {
                 });
             }
         }
-        let mut wanted = None;
-        ui.menu_button("Servers", |ui| {
-            for s in &self.servers {
-                let name = if text(s, "name").is_empty() { "Config can't be read" } else { text(s, "name") };
-                let name = if s["running"] == true { format!("{name} · running") } else { name.to_string() };
-                if ui.selectable_label(text(s, "id") == self.server, name).clicked() {
-                    wanted = Some(text(s, "id").to_string());
-                }
+        if known && !lan {
+            if ui.add(button("Automation")).clicked() {
+                screens::automation::open(self);
             }
-        });
-        if let Some(id) = wanted {
-            if self.edits.is_empty() {
-                self.show(&id);
-            } else {
-                self.confirm("Your unsaved mod changes will be lost.", "Open the other server", move |w| w.show(&id));
+            if ui.add(button("Settings")).clicked() {
+                screens::settings::open(self);
             }
         }
+        if known && ui.add(button("Admin")).clicked() {
+            screens::admin::open(self);
+        }
+        if ui.add(button("Servers")).clicked() {
+            screens::servers::open(self);
+        }
+    }
+
+    /// Open another server, asking first if that loses unsaved mod changes.
+    pub fn open_server(&mut self, id: &str) {
+        if self.edits.is_empty() {
+            return self.show(id);
+        }
+        let id = id.to_string();
+        self.confirm("Your unsaved mod changes will be lost.", "Open the other server", move |w| w.show(&id));
+    }
+
+    /// Look at the server again right away, after something changed.
+    pub fn look_again(&mut self) {
+        self.looked = None;
     }
 
     /// Server, FPS, players and memory, each with its line over time.
@@ -542,11 +556,23 @@ impl Window {
             ui.horizontal(|ui| {
                 ui.set_min_height(36.0);
                 ui.label(label(&format!("Mods {on}/{}", self.mods.len())));
-                ui.add_space(6.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add_enabled(!self.checking && on > 0, button(if self.checking { "Checking…" } else { "Check for updates" })).clicked() {
                         self.check_updates();
                     }
+                    if ui.add(button("Share list")).clicked() {
+                        screens::mods::open_share(self);
+                    }
+                    if ui.add(button("Presets")).clicked() {
+                        screens::mods::open_presets(self);
+                    }
+                    if ui.add(button("Add mods")).clicked() {
+                        screens::mods::open_add(self);
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let old = self.outdated();
                     if !old.is_empty() && ui.add(mint_button(format!("Update all ({})", old.len()))).clicked() {
                         for (m, version) in old {
@@ -648,6 +674,9 @@ impl Window {
                     let runs = list(&log["runs"]);
                     if runs.is_empty() {
                         return;
+                    }
+                    if ui.add(button("Full log")).clicked() {
+                        screens::log::open(self);
                     }
                     let name = |i: usize, r: &str| if i == 0 { format!("Latest: {}", run_name(r)) } else { run_name(r) };
                     let picked = runs.iter().position(|r| r == &log["run"]).unwrap_or(0);
@@ -833,19 +862,20 @@ impl eframe::App for Window {
             self.draw_backups(ui, Rect::from_min_max(bottom.min + vec2(0.0, gap / 2.0), bottom.max));
         }
         ui.painter().text(foot.center(), Align2::CENTER_CENTER, format!("COMMANDER {VERSION}"), mono(11.0), DIM);
+        screens::draw(self);
         self.draw_question();
         self.draw_toast();
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable};
     use std::{env, fs};
 
     /// The real window over a stopped server with two mods and two runs, without a screen.
-    fn window(name: &str) -> (Harness<'static, Window>, std::path::PathBuf) {
+    pub fn window(name: &str) -> (Harness<'static, Window>, std::path::PathBuf) {
         let dir = env::temp_dir().join(format!("commander-window-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let program = if cfg!(windows) { "ArmaReforgerServer.exe" } else { "ArmaReforgerServer" };
@@ -864,7 +894,7 @@ mod tests {
         (h, dir)
     }
 
-    fn until(h: &mut Harness<Window>, done: impl Fn(&Window) -> bool) {
+    pub fn until(h: &mut Harness<Window>, done: impl Fn(&Window) -> bool) {
         for _ in 0..500 {
             h.step();
             if done(h.state()) {
@@ -876,7 +906,7 @@ mod tests {
     }
 
     /// Set COMMANDER_SHOTS to a folder to get pictures of the window.
-    fn shot(h: &mut Harness<Window>, name: &str) {
+    pub fn shot(h: &mut Harness<Window>, name: &str) {
         if let Ok(to) = env::var("COMMANDER_SHOTS") {
             h.render().unwrap().save(std::path::Path::new(&to).join(format!("{name}.png"))).unwrap();
         }

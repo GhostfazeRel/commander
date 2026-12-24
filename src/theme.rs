@@ -111,6 +111,27 @@ pub fn panel<R>(ui: &mut Ui, rect: Rect, margin: Vec2, add: impl FnOnce(&mut Ui)
     .inner
 }
 
+/// A screen over the window, with its title and a Close button. True when it should close (button, Escape, click beside it).
+pub fn screen(ctx: &Context, title: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
+    let mut close = false;
+    let frame = Frame::new().fill(PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(6).inner_margin(28);
+    let modal = Modal::new(Id::unique(title)).frame(frame).backdrop_color(Color32::from_black_alpha(170)).show(ctx, |ui| {
+        let room = ctx.content_rect().size() - vec2(120.0, 120.0);
+        ui.set_width(width.min(room.x));
+        ui.horizontal(|ui| {
+            ui.set_min_height(36.0);
+            ui.label(label(title));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui.add(button("Close")).clicked());
+        });
+        ui.add_space(8.0);
+        ScrollArea::vertical().id_salt(title).max_height(room.y - 44.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+    });
+    close || modal.should_close()
+}
+
 /// The mint-to-sky line: on top of the header, on changed rows, in progress bars.
 pub fn accent_line(painter: &Painter, rect: Rect) {
     let mut mesh = Mesh::default();
