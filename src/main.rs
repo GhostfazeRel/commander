@@ -3,6 +3,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod server;
+mod theme;
 mod web;
 #[allow(dead_code)] // until main uses it
 mod window;
