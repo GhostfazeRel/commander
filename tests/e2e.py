@@ -209,7 +209,8 @@ def automation():
     assert not state()["running"]
 
     posts.clear()
-    soon = datetime.datetime.now() + datetime.timedelta(minutes=1)
+    # Commander takes up to 5 seconds to notice a new plan, so don't plan for a minute that is about to begin.
+    soon = datetime.datetime.now() + datetime.timedelta(seconds=80)
     call("auto" + server, {"crash": True, "whenEmpty": True, "times": [soon.strftime("%H:%M")]})
     call("start" + server, {})
     until("server runs for its planned restart", lambda: state()["running"])
