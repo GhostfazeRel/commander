@@ -4,11 +4,13 @@ A small control panel for Arma Reforger dedicated servers, and for LAN games you
 server, in its own window. Closing the window leaves it running in the tray.
 
 - **Server:** start, stop, restart, force stop; players, uptime, memory. Servers keep running if Commander closes.
+- **Speed graphs:** server FPS, players and memory over time.
 - **Settings:** server name, scenario, player limit, passwords, view distance and more, without editing the config file.
 - **Presets:** save a mod list with its scenario, and switch between them in one click.
 - **Mods:** search the Arma Workshop and add mods together with the mods they need, turn them on or off, change versions, update them. Warns when another mod still needs one.
 - **Problems:** errors that the 5 runs before did not have come first, and the crash reason is shown at the top.
 - **Undo:** every save first copies the config. Restore any copy with one click.
+- **Save games:** back them up, put a backup back, or start the server from an older one.
 - **Automation:** start the server again after a crash, restart it at set times (also only once nobody is playing), and post to Discord when it starts, stops or crashes.
 - **Share mod lists:** copy yours as text, or paste a friend's and see what changes first.
 - **Full log:** follow it live, search it, or show only the errors.
@@ -83,6 +85,12 @@ Open **Automation** in Commander. It works while Commander is running, also with
 - **After a crash** the server starts again, but stays off after 3 crashes in 10 minutes. Stop the server with Commander's own button: a server that is killed in another way counts as crashed.
 - **Planned restarts** use the computer's own time, and don't warn the players first.
 - **Discord** needs a webhook link of your channel. Crash messages contain the last entry of the crash log. Player names are only posted if you turn that on.
+
+## Save games
+
+Open **Saves** in Commander. The game makes the saves itself, and deletes old ones after a while; a backup stays until you delete it.
+**Start from here** counts for that one start: later starts and restarts, also after a crash, load what the game would load on its own.
+Backups are in `commander-saves` in the server's profile folder.
 
 ## Server on another machine
 
