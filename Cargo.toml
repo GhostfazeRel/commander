@@ -6,6 +6,7 @@ license = "MIT"
 edition = "2024"
 
 [dependencies]
+eframe = "0.38.1"
 getrandom = "0.4.4"
 serde = "1.0.230"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
@@ -17,3 +18,6 @@ tiny_http = "0.12.0"
 lto = true
 codegen-units = 1
 strip = true
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.1", features = ["wgpu", "snapshot", "eframe"] }
