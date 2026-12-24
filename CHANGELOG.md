@@ -2,6 +2,16 @@
 
 `+` added, `=` changed, `-` removed
 
+## 0.4.0
+
+```diff
++ Settings page: server name, player limit, join and admin password, view distance, third person view and more
++ Scenario picker with the scenarios of the server and of every mod that is on
++ Presets: save a mod list with its scenario and switch in one click, "No mods" is always there
+= Scenarios have readable names
+= The header has room for its buttons on smaller screens
+```
+
 ## 0.3.0
 
 ```diff

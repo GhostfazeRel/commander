@@ -58,7 +58,7 @@ button.danger { color: var(--bad); }
 button.small { padding: 5px 11px; font: 12px var(--mono); letter-spacing: 0; }
 button.up { color: var(--mint); border-color: #8fd9c455; }
 :focus-visible { outline: 1px solid var(--mint); outline-offset: 3px; }
-input[type=search], input[type=text], select, textarea { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 8px 13px; font-size: 13px; min-width: 0; }
+input[type=search], input[type=text], input[type=number], select, textarea { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 8px 13px; font-size: 13px; min-width: 0; }
 input::placeholder { color: var(--dim); }
 select option { background: var(--panel); }
 
@@ -66,6 +66,7 @@ ul { list-style: none; margin: 14px 0 0; padding: 0; }
 li { border-top: 1px solid var(--line); padding: 10px 4px; }
 .list, #mods { overflow: auto; min-height: 0; }
 #mods { flex: 1; }
+#filter { flex: 1 1 130px; width: 130px; }
 #mods li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto 104px; gap: 14px; align-items: center; padding-left: 12px; position: relative; }
 #mods li:hover { background: var(--raise); }
 #mods li.changed { background: var(--raise); }
@@ -88,6 +89,8 @@ summary { cursor: pointer; margin-top: 14px; font-size: 13px; color: var(--dim);
 #crash pre { max-height: 130px; }
 #toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); max-width: 90vw; z-index: 2; background: var(--raise); border-color: var(--line2); padding: 14px 20px; }
 dialog { width: min(720px, calc(100vw - 32px)); max-height: 80vh; color: inherit; overflow: auto; }
+.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; }
+form select { width: 100%; }
 #logBox { width: min(1200px, calc(100vw - 32px)); }
 #logBox pre { max-height: none; height: 58vh; }
 textarea { width: 100%; height: 170px; resize: vertical; color: inherit; font: 12px/1.6 var(--mono); }
@@ -98,9 +101,11 @@ form { margin-top: 18px; display: grid; gap: 14px; border-top: 1px solid var(--l
 form label { display: grid; gap: 6px; font-size: 13px; }
 a { color: var(--sky); }
 .uid { font: 11px var(--mono); color: var(--dim); overflow-wrap: anywhere; }
+@media (max-width: 1420px) {
+  header.panel { flex-wrap: wrap; padding: 20px; } .gauges { order: 1; width: 100%; margin: 0; flex-wrap: wrap; row-gap: 14px; } .gauge:first-child { border: 0; padding-left: 0; } .power { margin-left: auto; flex-wrap: wrap; }
+}
 @media (max-width: 1150px) {
   .app { height: auto; } .cols, .stack { display: flex; flex-direction: column; }
-  header.panel { flex-wrap: wrap; padding: 20px; } .gauges { order: 1; width: 100%; margin: 0; flex-wrap: wrap; row-gap: 14px; } .gauge:first-child { border: 0; padding-left: 0; } .power { margin-left: auto; }
   #mods { max-height: 70vh; } .list { max-height: 340px; }
 }
 @media (max-width: 600px) { .app { padding: 10px; } .panel { padding: 18px 16px; } #mods li { grid-template-columns: auto minmax(0, 1fr) 90px; } #mods .up { grid-column: 2; justify-self: start; } #mods input[type=text] { grid-column: 3; grid-row: 1; } }
@@ -123,6 +128,7 @@ a { color: var(--sky); }
       <button class="up" id="lanOpen" hidden>LAN game</button>
       <button id="serversOpen">Servers</button>
       <button id="admin">Admin</button>
+      <button class="server-only" id="settingsOpen">Settings</button>
       <button class="server-only" id="autoOpen">Automation</button>
       <button class="main server-only" id="start" hidden>Start</button>
       <button class="server-only" id="restart" hidden>Restart</button>
@@ -138,9 +144,10 @@ a { color: var(--sky); }
   <div class="cols">
     <section class="panel server-only">
       <div class="row">
-        <h2 class="grow">Mods</h2>
+        <h2>Mods</h2>
         <input type="search" id="filter" placeholder="Find a mod" aria-label="Find a mod">
         <button id="addMods">Add mods</button>
+        <button id="presetsOpen">Presets</button>
         <button id="shareMods">Share list</button>
         <button id="check">Check for updates</button>
         <button class="up" id="updateAll" hidden></button>
@@ -235,6 +242,39 @@ a { color: var(--sky); }
     <div class="row"><button id="shareCheck">Show what changes</button><button type="button" class="main" id="shareUse" hidden>Use this list</button></div>
   </form>
 </dialog>
+<dialog class="panel" id="settingsBox" aria-labelledby="settingsTitle">
+  <div class="row"><h2 class="grow" id="settingsTitle">Server settings</h2><button id="settingsClose">Close</button></div>
+  <form id="settingsForm">
+    <label>Server name<input type="text" name="name" maxlength="100" required></label>
+    <label>Scenario<select name="scenario"></select><span class="dim" id="scenarioNote" role="status"></span></label>
+    <label id="scenarioOther" hidden>Scenario ID<input type="text" name="scenarioId" placeholder="{ECC61978EDCC2B5A}Missions/23_Campaign.conf"></label>
+    <div class="pair">
+      <label>Players at most<input type="number" name="maxPlayers"></label>
+      <label>View distance (m)<input type="number" name="serverMaxViewDistance"></label>
+      <label>Network range (m)<input type="number" name="networkViewDistance"></label>
+    </div>
+    <p class="dim">View distance is how far players can see. Network range is how far away players and vehicles are sent to them; lower it if the server lags.</p>
+    <div class="pair">
+      <label>Password to join<input type="text" name="password" autocomplete="off" maxlength="64"></label>
+      <label>Admin password<input type="text" name="passwordAdmin" autocomplete="off" maxlength="64"></label>
+    </div>
+    <div class="row"><button type="button" class="small" id="dropPassword">Remove the join password</button><button type="button" class="small" id="dropPasswordAdmin">Remove the admin password</button></div>
+    <p class="dim">Saved passwords are never shown. Leave a field empty to keep its password.</p>
+    <label class="check"><input type="checkbox" class="switch" role="switch" name="visible">Show the server in the game's server list</label>
+    <label class="check"><input type="checkbox" class="switch" role="switch" name="thirdPerson">Allow third person view</label>
+    <label class="check"><input type="checkbox" class="switch" role="switch" name="battlEye">BattlEye anti-cheat</label>
+    <div class="row"><button class="main" id="settingsSave">Save</button></div>
+  </form>
+</dialog>
+<dialog class="panel" id="presetsBox" aria-labelledby="presetsTitle">
+  <div class="row"><h2 class="grow" id="presetsTitle">Presets</h2><button id="presetsClose">Close</button></div>
+  <p class="dim" style="margin-top:12px">A preset is a mod list with its scenario. Mods keep the versions you have now, and you can undo a switch.</p>
+  <ul id="presets"></ul>
+  <form id="presetForm" class="row" style="display:flex">
+    <input type="text" id="presetName" class="grow" maxlength="60" required placeholder="Name, for example Anizay" aria-label="Name of the new preset">
+    <button class="main" id="presetSave">Save the current mods and scenario</button>
+  </form>
+</dialog>
 <dialog class="panel" id="autoBox" aria-labelledby="autoTitle">
   <div class="row"><h2 class="grow" id="autoTitle">Automation</h2><button id="autoClose">Close</button></div>
   <p class="dim" style="margin-top:12px">Works while Commander is running. This page can be closed.</p>
@@ -289,7 +329,7 @@ function drawState() {
   $("gUp").textContent = on ? (h ? `${h}h ${min}m` : `${min}m`) : "--";
   $("gMem").textContent = on && state.memoryMb ? `${(state.memoryMb / 1024).toFixed(1)} GB` : "--";
   const sub = [busy, !busy && state.note, on && state.needsRestart && !busy && "Restart to use the saved config", on && state.players.join(", "),
-    (state.scenario || "").split("/").pop().replace(".conf", ""), state.port && `port ${state.port}`, server === "lan" && !on && "The game stopped hosting"].filter(Boolean).join(" · ");
+    state.scenario, state.port && `port ${state.port}`, server === "lan" && !on && "The game stopped hosting"].filter(Boolean).join(" · ");
   if ($("status").textContent !== sub) $("status").textContent = sub;
   $("start").hidden = on; $("stop").hidden = $("restart").hidden = !on;
   $("start").disabled = $("stop").disabled = $("restart").disabled = !!busy;
@@ -527,11 +567,11 @@ $("save").onclick = async () => {
 };
 
 // ---- backups ----
-function describe(c) {
+function describe(c, start = "Restoring ", none = "Same as the current config") {
   if (!c) return "Not a valid server config";
   const some = (list, word) => list.length && `${word} ${list.length > 3 ? plural(list.length, "mod") : list.join(", ")}`;
   const parts = [some(c.on, "turns on"), some(c.off, "turns off"), c.versions && `changes ${plural(c.versions, "mod version")}`, c.settings && "changes server settings"].filter(Boolean);
-  return parts.length ? "Restoring " + parts.join(", ") : "Same as the current config";
+  return parts.length ? start + parts.join(", ") : none;
 }
 // ---- share mods ----
 let shareReady = "";
@@ -564,6 +604,82 @@ $("shareUse").onclick = async () => {
     toast(state.running ? "Saved. Restart the server to use it." : "Saved."); await loadConfig(); poll();
   } catch (e) { toast(e.message); }
   $("shareUse").disabled = false;
+};
+
+// ---- settings ----
+const OTHER = "other", numbers = ["maxPlayers", "serverMaxViewDistance", "networkViewDistance"], secrets = ["password", "passwordAdmin"];
+let settings = {}, dropped = new Set();
+const dropButton = k => $(k === "password" ? "dropPassword" : "dropPasswordAdmin");
+function drawScenarios(groups) {
+  const pick = $("settingsForm").elements.scenario, keep = pick.value || settings.scenarioId || OTHER;
+  const known = groups.some(g => g.scenarios.some(s => s.id === settings.scenarioId));
+  pick.replaceChildren(...(settings.scenarioId && !known ? [el("option", { value: settings.scenarioId, textContent: `${settings.scenario} (now)` })] : []),
+    ...groups.map(g => el("optgroup", { label: g.name }, ...g.scenarios.map(s => el("option", { value: s.id, textContent: s.name + (s.id === settings.scenarioId ? " (now)" : "") })))),
+    el("option", { value: OTHER, textContent: "Another one, by its ID" }));
+  pick.value = keep;
+  $("scenarioOther").hidden = pick.value !== OTHER;
+}
+async function openSettings() {
+  if (edits.size) return toast("Save or discard your mod changes first.");
+  settings = await api("settings"); dropped.clear();
+  const f = $("settingsForm").elements;
+  $("settingsForm").reset(); f.scenario.replaceChildren();
+  f.name.value = settings.name || "";
+  for (const k of numbers) { const [min, max, usual] = settings.limits[k]; Object.assign(f[k], { min, max, placeholder: `${usual} (usual)`, value: settings[k] ?? "" }); }
+  for (const k of secrets) { f[k].placeholder = settings[k] ? "Set" : "None"; dropButton(k).hidden = !settings[k]; }
+  f.visible.checked = settings.visible; f.battlEye.checked = settings.battlEye; f.thirdPerson.checked = !settings.disableThirdPerson;
+  drawScenarios([]); $("scenarioNote").textContent = "Looking for scenarios…";
+  $("settingsBox").showModal();
+  const mine = settings;
+  try { const groups = await api("scenarios"); if (mine === settings) { drawScenarios(groups); $("scenarioNote").textContent = "From the server and the mods that are on."; } }
+  catch (e) { if (mine === settings) $("scenarioNote").textContent = e.message; }
+}
+$("settingsOpen").onclick = () => openSettings().catch(e => toast(e.message));
+$("settingsClose").onclick = () => $("settingsBox").close();
+$("settingsForm").elements.scenario.onchange = e => $("scenarioOther").hidden = e.target.value !== OTHER;
+for (const k of secrets) dropButton(k).onclick = () => { dropped.add(k); dropButton(k).hidden = true; $("settingsForm").elements[k].placeholder = "Removed when you save"; };
+$("settingsForm").onsubmit = async e => {
+  e.preventDefault();
+  const f = e.target.elements, set = {}, put = (k, v, was) => { if (v !== was) set[k] = v; };
+  put("name", f.name.value.trim(), settings.name || "");
+  put("scenarioId", f.scenario.value === OTHER ? f.scenarioId.value.trim() : f.scenario.value, settings.scenarioId || "");
+  for (const k of numbers) put(k, f[k].value === "" ? null : +f[k].value, settings[k] ?? null);
+  for (const k of secrets) if (f[k].value) set[k] = f[k].value; else if (dropped.has(k)) set[k] = "";
+  put("visible", f.visible.checked, settings.visible); put("battlEye", f.battlEye.checked, settings.battlEye); put("disableThirdPerson", !f.thirdPerson.checked, settings.disableThirdPerson);
+  if (!Object.keys(set).length) return $("settingsBox").close();
+  $("settingsSave").disabled = true;
+  try {
+    await api("settings", { rev: settings.rev, set });
+    $("settingsBox").close(); toast(state.running ? "Saved. Restart the server to use it." : "Saved."); await loadConfig(); poll();
+  } catch (err) { toast(err.message); }
+  $("settingsSave").disabled = false;
+};
+
+// ---- presets ----
+let presets = { rev: "", presets: [] };
+async function drawPresets() {
+  presets = await api("presets");
+  $("presets").replaceChildren(...presets.presets.map(p => el("li", { className: "row" },
+    el("div", { className: "grow" }, el("div", { textContent: p.name }),
+      el("div", { className: "dim", textContent: [p.mods ? plural(p.mods, "mod") : "", p.scenario, p.same ? "" : describe({ ...p.changes, settings: false }, "", "same mods")].filter(Boolean).join(" · ") })),
+    el("button", { textContent: p.same ? "In use" : "Use", disabled: p.same, onclick: () => preset("use", p.name) }),
+    ...(p.fixed ? [] : [el("button", { className: "danger", textContent: "Delete", onclick: () => confirm(`Delete the preset ${p.name}? Your current mods stay as they are.`) && preset("delete", p.name) })]))));
+}
+async function preset(action, name) {
+  if (edits.size) return toast("Save or discard your mod changes first.");
+  try {
+    await api("presets", { rev: presets.rev, action, name });
+    if (action === "use") { await loadConfig(); poll(); toast(`Now using ${name}.${state.running ? " Restart the server to use it." : ""}`); }
+    if (action === "save") { $("presetName").value = ""; toast(`Saved as ${name}.`); }
+  } catch (e) { toast(e.message); }
+  drawPresets().catch(e => toast(e.message));
+}
+$("presetsOpen").onclick = () => drawPresets().then(() => $("presetsBox").showModal(), e => toast(e.message));
+$("presetsClose").onclick = () => $("presetsBox").close();
+$("presetForm").onsubmit = e => {
+  e.preventDefault();
+  const name = $("presetName").value.trim();
+  if (!presets.presets.some(p => p.name === name) || confirm(`Replace the preset ${name}?`)) preset("save", name);
 };
 
 // ---- automation ----

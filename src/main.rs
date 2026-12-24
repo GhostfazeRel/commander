@@ -50,6 +50,14 @@ const SERVER: &str = "ArmaReforgerServer";
 /// A server that crashes this often within CRASH_WINDOW is not started again.
 const MAX_CRASHES: usize = 3;
 const CRASH_WINDOW: Duration = Duration::from_secs(600);
+/// Number settings with the lowest and highest value the server takes, and what it uses when they are missing.
+const NUMBERS: [(&str, u64, u64, u64); 3] =
+    [("maxPlayers", 1, 128, 64), ("serverMaxViewDistance", 500, 10000, 1600), ("networkViewDistance", 500, 5000, 1500)];
+/// Settings that are on or off, with what the server uses when they are missing.
+const SWITCHES: [(&str, bool); 3] = [("visible", true), ("battlEye", true), ("disableThirdPerson", false)];
+/// The preset that is always there, and its scenario, which comes with the server.
+const NO_MODS: &str = "No mods";
+const NO_MODS_SCENARIO: &str = "{59AD59368755F41A}Missions/21_GM_Eden.conf";
 
 type Res<T> = Result<T, (u16, String)>;
 
@@ -363,6 +371,58 @@ fn mod_name(m: &Value) -> Value {
     json!(m["name"].as_str().unwrap_or(mod_id(m)))
 }
 
+/// Where a setting is in the "game" part of the config.
+fn setting<'a>(game: &'a Value, key: &str) -> &'a Value {
+    if ["maxPlayers", "visible"].contains(&key) { &game[key] } else { &game["gameProperties"][key] }
+}
+
+/// "{16 hex digits}Missions/Name.conf"
+fn valid_scenario(id: &str) -> bool {
+    let parts = id.strip_prefix('{').and_then(|rest| rest.split_once('}'));
+    parts.is_some_and(|(guid, path)| valid_id(guid) && path.ends_with(".conf") && id.len() <= 300 && !id.contains(char::is_control))
+}
+
+/// A readable name for a scenario file: "Missions/23_Campaign_Arland.conf" is "Conflict Arland".
+fn scenario_name(id: &str) -> String {
+    let file = match id.rsplit('/').next().unwrap_or(id).trim_end_matches(".conf") {
+        "23_Campaign" => "Conflict_Everon", // the game's own names for these two
+        "24_CombatOps" => "Combat_Ops_Arland",
+        file => file,
+    };
+    let file = file.trim_start_matches(|c: char| c.is_ascii_digit() || c == '_');
+    let mut spaced = String::new();
+    for c in file.chars() {
+        if c.is_uppercase() && spaced.ends_with(char::is_lowercase) {
+            spaced.push(' ');
+        }
+        spaced.push(if c == '_' { ' ' } else { c });
+    }
+    let words = spaced.split_whitespace().map(|w| match w {
+        "Campaign" => "Conflict",
+        "GM" => "Game Master",
+        "Eden" => "Everon", // the island's old name
+        "CAH" => "Capture and Hold",
+        w => w,
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// Ids of the scenarios in a mod's list of files (resourceDatabase.rdb).
+/// An entry is the length of the path, the path, a zero byte, 6 other bytes and the file's id, lowest byte first.
+fn parse_scenarios(rdb: &[u8]) -> Vec<String> {
+    const FOLDER: &[u8] = b"Missions/";
+    let entry = |at: usize| {
+        let length = u32::from_le_bytes(rdb.get(at.checked_sub(4)?..at)?.try_into().ok()?) as usize;
+        let path = rdb.get(at..at.checked_add(length)?)?.strip_suffix(b"\0")?;
+        let guid = u64::from_le_bytes(rdb.get(at + length + 6..at + length + 14)?.try_into().ok()?);
+        Some(format!("{{{guid:016X}}}{}", std::str::from_utf8(path).ok()?)).filter(|id| valid_scenario(id))
+    };
+    let mut out: Vec<_> = (0..rdb.len()).filter(|i| rdb[*i..].starts_with(FOLDER)).filter_map(entry).collect();
+    out.sort_unstable_by_key(|id| scenario_name(id));
+    out.dedup();
+    out
+}
+
 fn ids(config: &Value) -> HashSet<&str> {
     mods(config).iter().map(mod_id).collect()
 }
@@ -504,6 +564,11 @@ impl Panel {
         self.config.with_file_name(if name == "config.json" { "panel-mods-off.json".into() } else { format!("panel-mods-off-{name}") })
     }
 
+    fn presets_path(&self) -> PathBuf {
+        let name = self.config_name();
+        self.config.with_file_name(if name == "config.json" { "panel-presets.json".into() } else { format!("panel-presets-{name}") })
+    }
+
     fn backup_prefix(&self) -> String {
         format!("{}.bak-", self.config_name())
     }
@@ -517,11 +582,15 @@ impl Panel {
     }
 
     fn off_mods(&self) -> Res<Vec<Value>> {
-        let path = self.off_path();
+        Self::read_list(&self.off_path())
+    }
+
+    /// One of the lists that Commander keeps next to the config. It is empty before the first save.
+    fn read_list(path: &Path) -> Res<Vec<Value>> {
         if !path.exists() {
             return Ok(vec![]);
         }
-        let text = fs::read_to_string(&path).map_err(fail("Can't read the list of turned-off mods"))?;
+        let text = fs::read_to_string(path).map_err(fail(&format!("Can't read {}", path.display())))?;
         serde_json::from_str(&text).map_err(|_| (500, format!("{} is not valid JSON", path.display())))
     }
 
@@ -700,6 +769,179 @@ impl Panel {
         Ok(json!({"added": added}))
     }
 
+    // ---------- settings ----------
+
+    /// The settings a person can change. Passwords stay here: the page only learns whether there is one.
+    fn settings(&self) -> Res<Value> {
+        let (config, rev) = self.read_config()?;
+        let game = &config["game"];
+        let has = |key: &str| game[key].as_str().is_some_and(|p| !p.is_empty());
+        let mut out = json!({"rev": rev, "name": game["name"], "scenarioId": game["scenarioId"], "scenario": scenario_name(game["scenarioId"].as_str().unwrap_or("")),
+            "password": has("password"), "passwordAdmin": has("passwordAdmin")});
+        for (key, low, high, usual) in NUMBERS {
+            out[key] = setting(game, key).clone();
+            out["limits"][key] = json!([low, high, usual]);
+        }
+        for (key, usual) in SWITCHES {
+            out[key] = json!(setting(game, key).as_bool().unwrap_or(usual));
+        }
+        Ok(out)
+    }
+
+    /// Change only the settings that are in `body["set"]`. An empty password or number removes it.
+    fn change_settings(&self, body: &Value) -> Res<Value> {
+        let _guard = self.lock.lock().unwrap();
+        let old = self.check_rev(body)?;
+        let Some(set) = body["set"].as_object() else { return bad("Bad settings.") };
+        let mut new = old.clone();
+        let properties = &old["game"]["gameProperties"];
+        if !old["game"].is_object() || !(properties.is_object() || properties.is_null()) {
+            return bad("The server config has no proper \"game\" part.");
+        }
+        let game = &mut new["game"];
+        for (key, value) in set {
+            let text = value.as_str().unwrap_or("").trim();
+            let number = NUMBERS.iter().find(|n| n.0 == key);
+            let value = match key.as_str() {
+                "name" if text.is_empty() || text.chars().count() > 100 || text.contains(char::is_control) => {
+                    return bad("The server name must have 1 to 100 letters.");
+                }
+                "name" => json!(text),
+                "scenarioId" if !valid_scenario(text) => return bad("That is not a scenario ID. It looks like {ECC61978EDCC2B5A}Missions/23_Campaign.conf"),
+                "scenarioId" => json!(text),
+                "password" | "passwordAdmin" if text.is_empty() => Value::Null,
+                "password" | "passwordAdmin" if text.chars().count() < 3 || text.contains(|c: char| c.is_whitespace() || c.is_control()) => {
+                    return bad("Passwords need at least 3 letters and can't have spaces.");
+                }
+                "password" | "passwordAdmin" => json!(text),
+                _ if number.is_some() && value.is_null() => Value::Null,
+                _ if let Some((_, low, high, _)) = number => match value.as_u64().filter(|v| (low..=high).contains(&v)) {
+                    Some(v) => json!(v),
+                    None => return bad(format!("{key} must be a whole number from {low} to {high}.")),
+                },
+                _ if SWITCHES.iter().any(|s| s.0 == key) && value.is_boolean() => value.clone(),
+                _ => return bad("Unknown setting."),
+            };
+            let in_game = ["name", "scenarioId", "password", "passwordAdmin", "maxPlayers", "visible"].contains(&key.as_str());
+            let place = if in_game { &mut *game } else { &mut game["gameProperties"] };
+            if !value.is_null() {
+                place[key] = value;
+            } else if let Some(place) = place.as_object_mut() {
+                place.shift_remove(key);
+            }
+        }
+        self.save_config(&old, &new)?;
+        Ok(json!({"ok": true}))
+    }
+
+    /// Scenarios of the server itself and of every mod that is on, in groups.
+    /// Mods that were never downloaded are looked up on the Workshop.
+    fn scenarios(&self) -> Res<Value> {
+        let (config, _) = self.read_config()?;
+        let folders = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten().map(|d| d.path());
+        let read = |folder: &Path| fs::read(folder.join("resourceDatabase.rdb")).ok().map(|b| parse_scenarios(&b));
+        let row = |id: String| json!({"name": scenario_name(&id), "id": id});
+        let alone = ["Scenario0", "SP0", "Tutorial", "MpTest"]; // for one player or for testing
+        let own: Vec<_> = folders(self.dir.join("addons"))
+            .filter_map(|d| read(&d))
+            .flatten()
+            .filter(|id| !alone.iter().any(|a| id.contains(&format!("Missions/{a}"))))
+            .map(row)
+            .collect();
+        let mut groups = vec![json!({"name": "Arma Reforger", "scenarios": own})];
+        let downloaded: HashMap<String, PathBuf> = folders(self.profile.join("addons"))
+            .filter_map(|d| Some((d.file_name()?.to_str()?.rsplit_once('_')?.1.to_ascii_uppercase(), d)))
+            .collect();
+        let mut missing = vec![];
+        for m in mods(&config) {
+            match downloaded.get(&mod_id(m).to_ascii_uppercase()).and_then(|d| read(d)) {
+                Some(found) => groups.push(json!({"name": mod_name(m), "scenarios": found.into_iter().map(row).collect::<Vec<_>>()})),
+                None if valid_id(mod_id(m)) => missing.push(mod_id(m)),
+                None => {}
+            }
+        }
+        for page in workshop_mods(&missing) {
+            let list = page["asset"]["scenarios"].as_array().map_or(&[][..], |a| a).iter();
+            let list: Vec<_> = list
+                .filter(|s| s["gameId"].as_str().is_some_and(valid_scenario))
+                .map(|s| json!({"name": s["name"], "id": s["gameId"]}))
+                .collect();
+            groups.push(json!({"name": page["asset"]["name"], "scenarios": list}));
+        }
+        groups.retain(|g| g["scenarios"].as_array().is_some_and(|s| !s.is_empty()));
+        Ok(json!(groups))
+    }
+
+    // ---------- presets ----------
+
+    /// The config with a preset's mods and scenario. Mods we know keep their current version, so an old preset doesn't bring back old mods.
+    fn with_preset(config: &Value, off: &[Value], preset: &Value) -> Value {
+        let ours = |m: &Value| mods(config).iter().chain(off.iter().map(|o| &o["mod"])).find(|k| mod_id(k) == mod_id(m)).cloned();
+        let list: Vec<_> = preset["mods"].as_array().map_or(&[][..], |a| a).iter().map(|m| ours(m).unwrap_or(m.clone())).collect();
+        let mut new = config.clone();
+        new["game"]["mods"] = json!(list);
+        if preset["scenarioId"].is_string() {
+            new["game"]["scenarioId"] = preset["scenarioId"].clone();
+        }
+        new
+    }
+
+    fn all_presets(&self) -> Res<Vec<Value>> {
+        let mut list = Self::read_list(&self.presets_path())?;
+        list.push(json!({"name": NO_MODS, "scenarioId": NO_MODS_SCENARIO, "mods": []}));
+        Ok(list)
+    }
+
+    fn list_presets(&self) -> Res<Value> {
+        let (config, rev) = self.read_config()?;
+        let off = self.off_mods()?;
+        let row = |p: &Value| {
+            let new = Self::with_preset(&config, &off, p);
+            json!({"name": p["name"], "scenario": scenario_name(p["scenarioId"].as_str().unwrap_or("")), "mods": mods(&new).len(),
+                "changes": diff(&config, &new), "same": config == new, "fixed": p["name"] == NO_MODS})
+        };
+        Ok(json!({"rev": rev, "presets": self.all_presets()?.iter().map(row).collect::<Vec<_>>()}))
+    }
+
+    /// Save the current mods and scenario under a name, or use or delete a saved one.
+    fn change_presets(&self, body: &Value) -> Res<Value> {
+        let name = body["name"].as_str().unwrap_or("").trim();
+        if name.is_empty() || name.chars().count() > 60 || name.contains(char::is_control) {
+            return bad("Give the preset a name of at most 60 letters.");
+        }
+        let _guard = self.lock.lock().unwrap();
+        let config = self.check_rev(body)?;
+        if !config["game"].is_object() {
+            return bad("The server config has no \"game\" part.");
+        }
+        let action = body["action"].as_str().unwrap_or("");
+        if action == "use" {
+            let all = self.all_presets()?;
+            let Some(preset) = all.iter().find(|p| p["name"] == name) else { return bad("That preset is gone.") };
+            self.save_config(&config, &Self::with_preset(&config, &self.off_mods()?, preset))?;
+            return Ok(json!({"ok": true}));
+        }
+        if name.eq_ignore_ascii_case(NO_MODS) {
+            return bad("That preset is always there. Pick another name.");
+        }
+        let mut list = Self::read_list(&self.presets_path())?;
+        let at = list.iter().position(|p| p["name"] == name);
+        match (action, at) {
+            ("save", at) => {
+                let new = json!({"name": name, "scenarioId": config["game"]["scenarioId"], "mods": mods(&config)});
+                match at {
+                    Some(i) => list[i] = new,
+                    None => list.push(new),
+                }
+            }
+            ("delete", Some(i)) => drop(list.remove(i)),
+            ("delete", None) => return bad("That preset is gone."),
+            _ => return bad("Unknown action."),
+        }
+        write_atomic(&self.presets_path(), &to_text(&json!(list))).map_err(fail("Can't save the presets"))?;
+        Ok(json!({"ok": true}))
+    }
+
     /// Newest Workshop version of every mod that has a fixed version.
     fn updates(&self) -> Res<Value> {
         let list = self.list_mods()?;
@@ -711,12 +953,7 @@ impl Panel {
             .map(mod_id)
             .filter(|id| valid_id(id))
             .collect();
-        let latest: BTreeMap<String, String> = thread::scope(|s| {
-            let jobs: Vec<_> = wanted.chunks(wanted.len().div_ceil(6).max(1))
-                .map(|ids| s.spawn(|| workshop(&ids.iter().map(|id| format!("{WORKSHOP}/{id}")).collect::<Vec<_>>())))
-                .collect();
-            jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).filter_map(|page| newest(&page)).collect()
-        });
+        let latest: BTreeMap<String, String> = workshop_mods(&wanted).iter().filter_map(newest).collect();
         if latest.is_empty() && !wanted.is_empty() {
             return Err((502, "Couldn't get versions from the Arma Workshop. Try again later.".into()));
         }
@@ -1005,7 +1242,7 @@ impl Panel {
         let (config, _) = self.read_config()?;
         let game = &config["game"];
         let mut out = json!({
-            "name": game["name"], "scenario": game["scenarioId"], "maxPlayers": game["maxPlayers"],
+            "name": game["name"], "scenario": scenario_name(game["scenarioId"].as_str().unwrap_or("")), "maxPlayers": game["maxPlayers"],
             "port": config["bindPort"].as_u64().unwrap_or(2001), "running": false, "admin": config["rcon"]["password"].is_string(),
             "note": self.life.lock().unwrap().note,
         });
@@ -1252,6 +1489,17 @@ fn curl(args: &[&str], urls: &[String]) -> Option<Vec<u8>> {
 /// The data inside Workshop pages. One curl call per batch, so its connection is reused.
 fn workshop(urls: &[String]) -> Vec<Value> {
     curl(&["--max-time", "20"], urls).map_or(vec![], |out| parse_workshop(&String::from_utf8_lossy(&out)))
+}
+
+/// The Workshop pages of many mods, a few at the same time.
+fn workshop_mods(ids: &[&str]) -> Vec<Value> {
+    thread::scope(|s| {
+        let jobs: Vec<_> = ids
+            .chunks(ids.len().div_ceil(6).max(1))
+            .map(|ids| s.spawn(|| workshop(&ids.iter().map(|id| format!("{WORKSHOP}/{id}")).collect::<Vec<_>>())))
+            .collect();
+        jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
+    })
 }
 
 /// The JSON that Workshop pages embed; several pages may follow each other.
@@ -1827,6 +2075,9 @@ fn route(app: &Arc<App>, req: &mut Request) -> Res<Value> {
             "/api/backups" => panel()?.list_backups(),
             "/api/log" => any()?.log(param("run")),
             "/api/lines" => any()?.lines(param("run"), param("from")),
+            "/api/settings" => panel()?.settings(),
+            "/api/scenarios" => panel()?.scenarios(),
+            "/api/presets" => panel()?.list_presets(),
             "/api/auto" => Ok(app.automation(&*panel()?)),
             _ => Err((404, "Not found".into())),
         };
@@ -1839,6 +2090,8 @@ fn route(app: &Arc<App>, req: &mut Request) -> Res<Value> {
         "/api/update" => app.install_update(),
         "/api/quit" => app.quit(),
         "/api/auto" => app.set_automation(&*panel()?, &body),
+        "/api/settings" => panel()?.change_settings(&body),
+        "/api/presets" => panel()?.change_presets(&body),
         "/api/mods/add" => panel()?.add_mod(&body),
         "/api/mods/import" => panel()?.import_mods(&body),
         "/api/servers/forget" => app.forget(&body),
@@ -2180,6 +2433,53 @@ mod tests {
         assert!(!ended_well("1 ENGINE       : Game destroyed.\n"));
         assert!(shared_mods("[]").is_err() && shared_mods(r#"[{"modId": "../x"}]"#).is_err());
         assert_eq!(shared_mods(r#"{"game": {"mods": [{"modId": "aaaaaaaaaaaaaaaa", "x": 1}]}}"#).unwrap(), [json!({"modId": "A".repeat(16)})]);
+    }
+
+    #[test]
+    fn changes_settings_and_uses_presets() {
+        let p = panel("settings");
+        let rev = || p.read_config().unwrap().1;
+        let set = |v: Value| p.change_settings(&json!({"rev": rev(), "set": v}));
+        let original = fs::read_to_string(&p.config).unwrap();
+        let wrong = [json!({"maxPlayers": 129}), json!({"maxPlayers": "9"}), json!({"serverMaxViewDistance": 499}), json!({"name": " "}), json!({"password": "a b c"}),
+            json!({"passwordAdmin": "ab"}), json!({"scenarioId": "Missions/x.conf"}), json!({"visible": 1}), json!({"rcon": {}}), json!({})];
+        assert!(wrong.iter().all(|w| set(w.clone()).is_err()));
+        assert_eq!(fs::read_to_string(&p.config).unwrap(), original);
+        let scenario = "{ECC61978EDCC2B5A}Missions/23_Campaign.conf";
+        set(json!({"name": " New ", "maxPlayers": 32, "networkViewDistance": 1000, "battlEye": false, "passwordAdmin": "secret1", "password": "", "scenarioId": scenario})).unwrap();
+        let config = p.read_config().unwrap().0;
+        let game = &config["game"];
+        assert_eq!((&game["name"], &game["maxPlayers"], &game["gameProperties"]), (&json!("New"), &json!(32), &json!({"networkViewDistance": 1000, "battlEye": false})));
+        assert!(game.get("password").is_none() && game["passwordAdmin"] == "secret1" && config["bindPort"] == 2001);
+        let shown = p.settings().unwrap();
+        assert!(shown["passwordAdmin"] == true && shown["password"] == false && shown["visible"] == true && !shown.to_string().contains("secret1"));
+        set(json!({"maxPlayers": null})).unwrap();
+        assert!(p.read_config().unwrap().0["game"].get("maxPlayers").is_none());
+
+        let preset = |action: &str, name: &str| p.change_presets(&json!({"rev": rev(), "action": action, "name": name}));
+        preset("save", "All").unwrap();
+        assert!(!fs::read_to_string(p.presets_path()).unwrap().contains("secret1"));
+        change(&p, json!([{"modId": "B", "on": true, "version": "2.0"}, {"modId": "C", "on": false}])).unwrap();
+        preset("use", NO_MODS).unwrap();
+        assert_eq!((order(&p), p.settings().unwrap()["scenario"].clone()), ("".into(), json!("Game Master Everon")));
+        preset("use", "All").unwrap();
+        let config = p.read_config().unwrap().0;
+        assert_eq!((order(&p), &mods(&config)[1]["version"], &config["game"]["scenarioId"]), ("ABCD".into(), &json!("2.0"), &json!(scenario)));
+        assert!(p.list_presets().unwrap()["presets"][0]["same"] == true);
+        assert!(preset("save", "no mods").is_err() && preset("use", "x").is_err() && preset("save", "").is_err());
+        preset("delete", "All").unwrap();
+        assert_eq!(p.list_presets().unwrap()["presets"].as_array().unwrap().len(), 1);
+        fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    #[test]
+    fn finds_scenarios() {
+        let entry = |path: &str, guid: u64| [&(path.len() as u32 + 1).to_le_bytes()[..], path.as_bytes(), &[0, 6, 0, 0, 0, 0, 0], &guid.to_le_bytes()].concat();
+        let rdb = [b"FORM".to_vec(), entry("Missions/GM_Anizay.conf", 0x1A07351573BDF963), entry("Missions/x.et", 1), b"Missions/".to_vec()].concat();
+        assert_eq!(parse_scenarios(&rdb), ["{1A07351573BDF963}Missions/GM_Anizay.conf"]);
+        assert!(parse_scenarios(b"Missions/").is_empty() && parse_scenarios(b"\xff\xff\xff\xffMissions/a.conf\0").is_empty());
+        let names = ["Missions/23_Campaign_Arland.conf", "Missions/CombatOpsEveron.conf", "Missions/GM_Anizay.conf"].map(scenario_name);
+        assert_eq!(names, ["Conflict Arland", "Combat Ops Everon", "Game Master Anizay"]);
     }
 
     #[test]

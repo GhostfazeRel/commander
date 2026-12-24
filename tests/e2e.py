@@ -141,9 +141,9 @@ def lan_game():
             f.write("10:00:03.000 half")
         assert call(f"lines{lan}&run={logs.name}&from={lines['next']}")["text"] == "", "half a line waits"
         log.write_text(hosting)
-        for path, body in {"start": {}, "stop": {}, "kill": {}, "restart": {}, "mods": {}, "mods/add": {}, "mods/import": {}, "auto": {}, "updates": {}, "restore": {}, "admin/enable": {}}.items():
+        for path, body in {"start": {}, "stop": {}, "kill": {}, "restart": {}, "mods": {}, "mods/add": {}, "mods/import": {}, "auto": {}, "settings": {}, "presets": {}, "updates": {}, "restore": {}, "admin/enable": {}}.items():
             call(path + lan, body, fails="only works on dedicated servers")
-        for path in ("mods", "backups", "auto"):
+        for path in ("mods", "backups", "auto", "settings", "scenarios", "presets"):
             call(path + lan, fails="only works on dedicated servers")
         call("admin" + lan, {"action": "players"}, fails="add the line there to Steam")
         commands = []
@@ -287,6 +287,27 @@ try:
     call("restore" + server, {"rev": backups["rev"], "name": backups["backups"][0]["name"]})
     assert config.read_bytes() == original
     print("ok: shared mod list", flush=True)
+
+    path, guid = b"Missions/GM_Test.conf", 0x1A07351573BDF963
+    files = b"FORM" + struct.pack("<I", len(path) + 1) + path + b"\0" + b"\6\0\0\0\0\0" + struct.pack("<Q", guid)
+    for addon in ("addons/data", "profile/addons/ModA_" + "A" * 16, "profile/addons/Other_" + "E" * 16):
+        (folder / addon).mkdir(parents=True)
+        (folder / addon / "resourceDatabase.rdb").write_bytes(files)
+    groups = call("scenarios" + server)
+    scenario = {"name": "Game Master Test", "id": "{1A07351573BDF963}" + path.decode()}
+    assert groups[:2] == [{"name": n, "scenarios": [scenario]} for n in ("Arma Reforger", "Mod A")] and "Other" not in str(groups), groups
+    rev = lambda: call("settings" + server)["rev"]
+    call("presets" + server, {"rev": rev(), "action": "save", "name": "Before"})
+    call("settings" + server, {"rev": rev(), "set": {"maxPlayers": 500}}, fails="from 1 to 128")
+    call("settings" + server, {"rev": rev(), "set": {"scenarioId": scenario["id"], "password": "hunter22", "maxPlayers": 9}})
+    assert call("settings" + server)["password"] is True and "hunter22" not in str([call(p + server) for p in ("settings", "state", "presets", "backups")])
+    assert state()["scenario"] == "Game Master Test" and state()["maxPlayers"] == 9
+    call("presets" + server, {"rev": rev(), "action": "use", "name": "No mods"})
+    assert json.loads(config.read_bytes())["game"]["mods"] == []
+    call("presets" + server, {"rev": rev(), "action": "use", "name": "Before"})
+    assert json.loads(config.read_bytes())["game"]["mods"] == mods
+    config.write_bytes(original)
+    print("ok: settings, scenarios and presets", flush=True)
 
     call("stop" + server, {})
     until("server stopped before the automation test", lambda: not state()["running"])

@@ -4,6 +4,8 @@ A small control panel for Arma Reforger dedicated servers, and for LAN games you
 server and opens in your browser.
 
 - **Server:** start, stop, restart, force stop; players, uptime, memory. Servers keep running if Commander closes.
+- **Settings:** server name, scenario, player limit, passwords, view distance and more, without editing the config file.
+- **Presets:** save a mod list with its scenario, and switch between them in one click.
 - **Mods:** search the Arma Workshop and add mods together with the mods they need, turn them on or off, change versions, update them. Warns when another mod still needs one.
 - **Problems:** errors that the 5 runs before did not have come first, and the crash reason is shown at the top.
 - **Undo:** every save first copies the config. Restore any copy with one click.
@@ -86,7 +88,7 @@ Rented servers that only give you a web page are not supported.
 - Changes apply after a server restart.
 - "Turn on admin controls" adds an `rcon` block to the config with a random password, reachable from that machine only.
 - Server passwords are never sent to the page (only the LAN game line shows its own password), but config backups (`<config>.bak-panel-<date>`) contain them, like the config itself.
-- Your server list, with the Discord links, is in `~/.config/commander/servers.json`, on Windows in `%APPDATA%\commander\servers.json`. The LAN game password is in `lan-password.txt` next to it. Turned-off mods are kept in `panel-mods-off*.json` next to the config.
+- Your server list, with the Discord links, is in `~/.config/commander/servers.json`, on Windows in `%APPDATA%\commander\servers.json`. The LAN game password is in `lan-password.txt` next to it. Turned-off mods and presets are kept in `panel-mods-off*.json` and `panel-presets*.json` next to the config.
 - Another port: `commander --port 9000`.
 
 Tests: `cargo test` and `python3 tests/e2e.py`. Neither starts an Arma server.
