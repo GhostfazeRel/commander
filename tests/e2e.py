@@ -8,7 +8,17 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 WINDOWS = os.name == "nt"
 EXE = ".exe" if WINDOWS else ""
 PORT, HUB = 8798, 8797
-STAND_IN = "fn main() { loop { std::thread::sleep(std::time::Duration::from_secs(1)) } }"
+# With -logStats it writes one line of figures, in a run older than the ones the tests make.
+STAND_IN = r"""fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let (true, Some(at)) = (args.iter().any(|a| a == "-logStats"), args.iter().position(|a| a == "-profile")) {
+        let run = std::path::Path::new(&args[at + 1]).join("logs/logs_2000-01-01_00-00-00");
+        std::fs::create_dir_all(&run).unwrap();
+        let line = "00:00:10.000 DEFAULT      : FPS: 60.0, frame time (avg: 16.7 ms), Mem: 2048 kB, Player: 0, AI: 0\n";
+        std::fs::write(run.join("console.log"), line).unwrap();
+    }
+    loop { std::thread::sleep(std::time::Duration::from_secs(1)) }
+}"""
 tmp = pathlib.Path(tempfile.mkdtemp(prefix="commander e2e "))  # the space is on purpose
 PROTON = tmp / "compatdata"
 DOCUMENTS = tmp / "Documents" if WINDOWS else PROTON / "pfx/drive_c/users/steamuser/Documents"
@@ -326,6 +336,7 @@ try:
     until("server runs", lambda: state()["running"])
     assert not state()["needsRestart"] and state()["memoryMb"] is not None and state()["uptime"] < 60
     call("start" + server, {}, fails="already running")
+    until("speed figures are read", lambda: [p[1:] for p in call("stats" + server)["points"]] == [[60.0, 2, 0]])
 
     time.sleep(2.5)
     change = {"rev": call("mods" + server)["rev"], "changes": [{"modId": "B" * 16, "on": False}]}
