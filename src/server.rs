@@ -60,6 +60,8 @@ const NUMBERS: [(&str, u64, u64, u64); 3] =
 const SWITCHES: [(&str, bool); 3] = [("visible", true), ("battlEye", true), ("disableThirdPerson", false)];
 /// How many runs the player history looks back.
 const HISTORY_RUNS: usize = 100;
+/// The most points a speed graph gets.
+const STATS_POINTS: usize = 360;
 /// The server folder that is being installed or updated. Nothing may start from it then.
 static BUSY_FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// The preset that is always there, and its scenario, which comes with the server.
@@ -1086,6 +1088,8 @@ impl Panel {
             .arg("-profile")
             .arg(&self.profile)
             .args(self.args.split_whitespace())
+            // A line with FPS, memory and players every 10 s, for the speed graphs, unless their own options ask already.
+            .args((!self.args.split_whitespace().any(|a| a.eq_ignore_ascii_case("-logStats"))).then_some(["-logStats", "10000"]).into_iter().flatten())
             .current_dir(&self.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1387,6 +1391,30 @@ impl Panel {
         Ok(json!({"players": list, "runs": self.runs().len().min(HISTORY_RUNS)}))
     }
 
+    /// Server FPS, memory (MB) and players over one run, as [time, fps, memory, players], oldest first.
+    fn stats(&self, wanted: &str) -> Res<Value> {
+        let runs = self.runs();
+        let run = if wanted.is_empty() { runs.first() } else { runs.iter().find(|r| *r == wanted) };
+        let Some(run) = run else {
+            return if wanted.is_empty() { Ok(json!({"points": []})) } else { bad("No such log.") };
+        };
+        let mut points = vec![];
+        if let Some(mut now) = run_start(run) {
+            for line in read_lossy(&self.log_path(run)).lines() {
+                now = later(now, line);
+                if let Some((fps, memory, players)) = stat(line) {
+                    points.push((now, fps, memory, players));
+                }
+            }
+        }
+        // Merged points keep the worst of their group, so that short dips stay visible.
+        let points: Vec<_> = points
+            .chunks(points.len().div_ceil(STATS_POINTS).max(1))
+            .filter_map(|group| group.iter().copied().reduce(|a, b| (a.0, a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))))
+            .collect();
+        Ok(json!({"run": run, "points": points}))
+    }
+
     fn log_path(&self, run: &str) -> PathBuf {
         self.profile.join("logs").join(run).join("console.log")
     }
@@ -1681,6 +1709,26 @@ fn clock(line: &str) -> Option<f64> {
     Some(parts.next()?? * 3600.0 + parts.next()?? * 60.0 + parts.next()??)
 }
 
+/// The time of a log line that follows one written at `now`, or `now` if the line has none.
+fn later(now: i64, line: &str) -> i64 {
+    let Some(clock) = clock(line) else { return now };
+    // Lines only have a time of day. A big step back is midnight; small ones are lines out of order.
+    let mut then = now - now.rem_euclid(86400) + clock as i64;
+    if then + 43200 < now {
+        then += 86400;
+    }
+    now.max(then)
+}
+
+/// FPS, memory in MB and players from a line that the server writes because of -logStats.
+fn stat(line: &str) -> Option<(f64, u64, u64)> {
+    // The message has to begin this way, which keeps out chat messages with the same words.
+    let message = line.split_once(": ")?.1.strip_prefix("FPS: ")?;
+    let number = |key: &str| message.split_once(key)?.1.split([' ', ',']).next()?.parse::<u64>().ok();
+    let fps = message.split(',').next()?.parse::<f64>().ok().filter(|f| f.is_finite())?;
+    Some((fps, number(", Mem: ")? / 1024, number(", Player: ")?))
+}
+
 /// One stay of a player on the server, in seconds of this computer's own time.
 #[derive(Debug, PartialEq)]
 struct Visit {
@@ -1710,14 +1758,7 @@ fn visits(log: &str, start: i64) -> (Vec<Visit>, i64) {
     let mut out: Vec<Visit> = vec![];
     let mut now = start;
     for line in log.lines() {
-        if let Some(clock) = clock(line) {
-            // Lines only have a time of day. A big step back is midnight; small ones are lines out of order.
-            let mut then = now - now.rem_euclid(86400) + clock as i64;
-            if then + 43200 < now {
-                then += 86400;
-            }
-            now = now.max(then);
-        }
+        now = later(now, line);
         let begin = |id: u32, out: &mut Vec<Visit>| {
             if !out.iter().any(|v| v.id == id && v.to.is_none()) {
                 out.push(Visit { id, uid: String::new(), name: String::new(), from: now, to: None });
@@ -2407,6 +2448,7 @@ pub fn call(app: &Arc<App>, url: &str, body: Option<&Value>) -> Res<Value> {
             "mods" => panel()?.list_mods(),
             "backups" => panel()?.list_backups(),
             "log" => any()?.log(param("run")),
+            "stats" => any()?.stats(param("run")),
             "lines" => any()?.lines(param("run"), param("from")),
             "settings" => panel()?.settings(),
             "scenarios" => panel()?.scenarios(),
@@ -2736,6 +2778,38 @@ mod tests {
         let list = p.history().unwrap()["players"].clone();
         assert_eq!((&list[0]["name"], &list[0]["count"], &list[0]["online"], &list[1]["uid"]), (&json!("Two Words"), &json!(2), &json!(false), &json!("u1")));
         assert_eq!(list[1]["visits"][1], json!({"from": "2026-02-28 23:50", "seconds": 1200}));
+        fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    #[test]
+    fn reads_speed_stats() {
+        let line = |time: &str, fps: &str, kb: u64, players: u64| {
+            format!("{time} DEFAULT      : FPS: {fps}, frame time (avg: 16.7 ms, min: 1.0 ms, max: 30.0 ms, mean: 16.0 ms, median: 16.0 ms), Mem: {kb} kB, Player: {players}, AI: 9, AIChar: 9, Veh: 1 (2), Proj (S: 0, M: 0)\n")
+        };
+        let p = panel("stats");
+        assert_eq!(p.stats("").unwrap(), json!({"points": []}));
+        assert!(p.stats("logs_x").is_err());
+        let run = "logs_2026-02-28_23-59-50";
+        fs::create_dir_all(p.profile.join("logs").join(run)).unwrap();
+        let start = run_start(run).unwrap();
+        let log = line("23:59:55.000", "60.0", 2048, 1)
+            + "00:00:05.000 DEFAULT      : FPS: broken, Mem: 1 kB, Player: 1, AI\n00:00:05.000 DEFAULT      : FPS: 1.0, Mem: \n"
+            + "00:00:05.000 CHAT         : Greg: FPS: 1.0, Mem: 1 kB, Player: 1, AI\n"
+            + &line("00:00:05.000", "12.5", 4096, 3);
+        fs::write(p.log_path(run), &log).unwrap();
+        assert_eq!(p.stats(run).unwrap(), json!({"run": run, "points": [[start + 5, 60.0, 2, 1], [start + 15, 12.5, 4, 3]]}));
+        assert!(errors(&log).is_empty() && players(&log).is_empty() && visits(&log, start).0.is_empty());
+
+        // 721 lines become groups of 3, which keep the lowest FPS and the highest memory and players.
+        let long: String = (0..721)
+            .map(|i| {
+                let (fps, kb, players) = if i == 4 { ("5.0", 9216, 7) } else { ("60.0", 1024, 1) };
+                line(&format!("{:02}:{:02}:{:02}.000", i / 360, i / 6 % 60, i % 6 * 10), fps, kb, players)
+            })
+            .collect();
+        fs::write(p.log_path(run), long).unwrap();
+        let points = p.stats("").unwrap()["points"].as_array().unwrap().clone();
+        assert_eq!((points.len(), &points[1][1], &points[1][2], &points[1][3]), (241, &json!(5.0), &json!(9), &json!(7)));
         fs::remove_dir_all(&p.dir).unwrap();
     }
 
