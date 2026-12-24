@@ -181,6 +181,28 @@ pub fn switch(ui: &mut Ui, on: &mut bool, name: &str) -> Response {
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// Levels out the jitter and rounds the corners, but keeps a real drop as deep as it was.
+fn smooth(values: &[f64], top: f64) -> Vec<f64> {
+    let reach = (values.len() / 50).max(1);
+    let near = |v: &[f64], i: usize| (i.saturating_sub(reach), (i + reach + 1).min(v.len()));
+    let level: Vec<f64> = (0..values.len())
+        .map(|i| {
+            let (from, to) = near(values, i);
+            let part = &values[from..to];
+            let (mean, low) = (part.iter().sum::<f64>() / part.len() as f64, part.iter().copied().fold(f64::MAX, f64::min));
+            let both_sides = part[0].min(part[part.len() - 1]);
+            if both_sides - low > top * 0.1 { low } else { mean }
+        })
+        .collect();
+    (0..level.len())
+        .map(|i| {
+            let (from, to) = near(&level, i);
+            let weight = |j: usize| (-4.5 * (j as f64 - i as f64).powi(2) / (reach * reach) as f64).exp();
+            (from..to).map(|j| level[j] * weight(j)).sum::<f64>() / (from..to).map(weight).sum::<f64>()
+        })
+        .collect()
+}
+
 /// One value over time, `points` being (seconds, value). Returns the point under the mouse.
 pub fn chart(ui: &mut Ui, size: Vec2, points: &[(f64, f64)], top: f64, color: Color32, name: &str) -> Option<(f64, f64)> {
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
@@ -194,7 +216,8 @@ pub fn chart(ui: &mut Ui, size: Vec2, points: &[(f64, f64)], top: f64, color: Co
         let x = (p.0 - first) / (last - first).max(1.0);
         pos2(rect.left() + rect.width() * x as f32, rect.bottom() - rect.height() * (p.1 / top.max(1e-9)).clamp(0.0, 1.0) as f32)
     };
-    let line: Vec<Pos2> = points.iter().map(at).collect();
+    let values = smooth(&points.iter().map(|p| p.1).collect::<Vec<_>>(), top);
+    let line: Vec<Pos2> = points.iter().zip(values).map(|(p, v)| at(&(p.0, v))).collect();
     let mut under = Mesh::default();
     for p in &line {
         under.colored_vertex(*p, color.gamma_multiply(0.10));
@@ -210,4 +233,22 @@ pub fn chart(ui: &mut Ui, size: Vec2, points: &[(f64, f64)], top: f64, color: Co
     painter.vline(line[near].x, rect.y_range(), Stroke::new(1.0, MUTE));
     painter.circle(line[near], 3.0, color, Stroke::new(1.0, PANEL));
     Some(points[near])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smooth_lines_keep_drops() {
+        let mut fps: Vec<f64> = (0..300).map(|i| 58.0 + (i as f64 * 0.7).sin() * 1.6).collect();
+        fps[150] = 12.0;
+        let line = smooth(&fps, 60.0);
+        assert!(line[..130].iter().all(|v| (v - 58.0).abs() < 0.5), "jitter is gone");
+        assert!(line[150] < 16.0, "a short drop stays deep: {}", line[150]);
+        assert!(line.windows(2).all(|w| (w[0] - w[1]).abs() < 12.0), "no hard corners");
+        let steps: Vec<f64> = (0..300).map(|i| f64::from(i / 60)).collect();
+        assert!(smooth(&steps, 5.0).windows(2).all(|w| w[0] <= w[1] + 1e-9), "steps up only go up");
+        assert_eq!((smooth(&[], 1.0), smooth(&[3.0], 5.0)), (vec![], vec![3.0]));
+    }
 }
