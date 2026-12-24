@@ -250,10 +250,15 @@ def automation():
     call("auto" + server, {"times": ["25:00"]}, fails="not a time")
     call("auto" + server, {"webhook": "https://evil.example/api/webhooks/1/x"}, fails="not a Discord webhook")
     call("auto" + server, {"webhook": hook.replace("good", "bad")}, fails="didn't accept")
-    assert call("auto" + server) == {"crash": False, "times": [], "whenEmpty": False, "names": False, "webhook": False, "startup": False}
+    assert call("auto" + server) == {"crash": False, "times": [], "whenEmpty": False, "names": False, "webhook": False,
+                                     "notifyCrash": True, "notifyStartStop": False, "notifyJoin": False, "startup": False}
     call("auto" + server, {"crash": True, "webhook": hook, "names": True, "startup": True})
     assert "will post here" in posts.pop()
     saved = call("auto" + server)
+    call("auto" + server, {"crash": True, "names": True, "startup": True, "notifyJoin": True})
+    call("auto" + server, {"crash": True, "names": True, "startup": True})
+    saved = call("auto" + server)
+    assert saved["notifyJoin"], "leaving a desktop switch out keeps it"
     assert saved["webhook"] is True and saved["startup"] and "good-token" not in json.dumps([saved, call("servers"), call("state" + server)])
     call("auto" + server, {"crash": True, "names": True, "startup": False})
     assert not call("auto" + server)["startup"] and call("auto" + server)["webhook"], "leaving the link out keeps it"
@@ -309,6 +314,36 @@ def automation():
     print("ok: automation", flush=True)
 
 
+def app_mode():
+    """Without --web the port only takes "show the window". No display and no D-Bus, so nothing shows up on this desktop."""
+    quiet = {k: v for k, v in home.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET")}
+    quiet["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(tmp / "no bus")
+    app = subprocess.Popen([program, "--port", str(PORT), "--background"], env=quiet, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        # What the 0.5.0 page asks after "Update": the version lets it reload onto "/".
+        until("app starts", lambda: call("update")["current"] == "0.0.1")
+        for path, body in {"servers": None, "state": None, "start": {}, "quit": {}, "update": {}}.items():
+            call(path, body, fails="now an app with its own window")
+        url = f"http://127.0.0.1:{PORT}/"
+        assert urllib.request.urlopen(url).read().startswith(b"Commander is now an app")
+        for headers in ({}, {"Origin": "https://evil.example", "Content-Type": "application/json"}):
+            try:
+                urllib.request.urlopen(urllib.request.Request(url + "show", b"{}", headers))
+                raise AssertionError("a website must not reach the app")
+            except urllib.error.HTTPError as e:
+                assert e.code == 403, e.code
+        again = subprocess.run([program, "--port", str(PORT)], env=quiet, capture_output=True, timeout=30)
+        assert again.returncode == 0 and app.poll() is None, (again, app.poll())
+        time.sleep(1)
+        assert app.poll() is None, "a background Commander goes on without a window"
+    finally:
+        app.kill(); app.wait()
+    if not WINDOWS:  # Windows shows a message box, which waits for a click
+        alone = subprocess.run([program, "--port", str(PORT)], env=quiet, capture_output=True, text=True, timeout=30)
+        assert alone.returncode == 1 and "--web" in alone.stderr, alone
+    print("ok: app without a display", flush=True)
+
+
 folder = tmp / "my server"
 (folder / "profile").mkdir(parents=True)
 (tmp / "stand_in.rs").write_text(STAND_IN)
@@ -320,8 +355,9 @@ config.write_bytes(original)
 
 home = dict(os.environ, HOME=str(tmp / "home"), USERPROFILE=str(tmp / "home"), XDG_CONFIG_HOME=str(tmp / "home"), APPDATA=str(tmp / "home"))
 (tmp / "home").mkdir()
-# --restarted: don't open a browser
-subprocess.Popen([program, "--port", str(PORT), "--restarted"], env=home, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+app_mode()
+# --web: the page. --restarted: don't open a browser
+subprocess.Popen([program, "--web", "--port", str(PORT), "--restarted"], env=home, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 server = ""
 try:
     until("starts with an empty list", lambda: call("servers") == [])

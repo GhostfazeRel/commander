@@ -1,12 +1,16 @@
-//! The page in the browser, for using Commander over SSH.
+//! The page in the browser, for using Commander over SSH. Without --web the port only takes "show the window".
 
+use crate::desktop;
 use crate::server::{App, Res, VERSION, call};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 use tiny_http::{Header, Method, Request, Response};
 
 const PAGE: &str = include_str!("index.html");
+/// A browser tab that stayed open through the update from 0.5.0 shows this by itself.
+const NOW_AN_APP: &str = "Commander is now an app with its own window. You can close this tab.";
 
 fn header<'a>(req: &'a Request, name: &'static str) -> &'a str {
     req.headers().iter().find(|h| h.field.equiv(name)).map_or("", |h| h.value.as_str())
@@ -32,9 +36,29 @@ fn route(app: &Arc<App>, req: &mut Request) -> Res<Value> {
     call(app, url, Some(&body))
 }
 
-pub fn handle(app: &Arc<App>, mut req: Request) {
+/// What the port answers without --web.
+fn app_only(req: &Request, show: &Sender<()>) -> (u16, &'static str, String) {
+    let path = req.url().split('?').next().unwrap_or_default();
+    match (req.method(), path) {
+        (Method::Post, "/show") => {
+            desktop::show(show);
+            (200, "text/plain", "ok".into())
+        }
+        (Method::Get, "/") => (200, "text/plain; charset=utf-8", NOW_AN_APP.into()),
+        // The 0.5.0 page waits after "Update" until this names the new version, then loads "/" again.
+        // An error would leave it at "Installing..." for a minute and then claim that Commander didn't come back.
+        (Method::Get, "/api/update") => (200, "application/json", json!({"error": NOW_AN_APP, "current": VERSION}).to_string()),
+        _ if path.starts_with("/api/") => (410, "application/json", json!({"error": NOW_AN_APP}).to_string()),
+        _ => (404, "text/plain", "Not found".into()),
+    }
+}
+
+/// `show` is set without --web, and wakes the window.
+pub fn handle(app: &Arc<App>, mut req: Request, show: Option<&Sender<()>>) {
     let (status, kind, body) = if !allowed(&req, app.port) {
         (403, "text/plain", "Forbidden".to_string())
+    } else if let Some(show) = show {
+        app_only(&req, show)
     } else if *req.method() == Method::Get && req.url() == "/" {
         (200, "text/html; charset=utf-8", PAGE.replace("{VERSION}", VERSION))
     } else {

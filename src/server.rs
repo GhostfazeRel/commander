@@ -309,7 +309,10 @@ fn automation(v: &Value) -> Res<Value> {
         return bad("That is not a Discord webhook link. It starts with https://discord.com/api/webhooks/");
     }
     let on = |key: &str| v[key].as_bool().unwrap_or(false);
-    Ok(json!({"crash": on("crash"), "times": times, "whenEmpty": on("whenEmpty"), "names": on("names"), "webhook": webhook}))
+    // Desktop alerts. A crash is the one that nobody should miss.
+    let crashes = v["notifyCrash"].as_bool().unwrap_or(true);
+    Ok(json!({"crash": on("crash"), "times": times, "whenEmpty": on("whenEmpty"), "names": on("names"), "webhook": webhook,
+        "notifyCrash": crashes, "notifyStartStop": on("notifyStartStop"), "notifyJoin": on("notifyJoin")}))
 }
 
 /// The part of a Discord webhook link after the website. Discord's test versions give links with their own names.
@@ -1147,12 +1150,18 @@ impl Panel {
         let auto = self.auto.lock().unwrap().clone();
         let (webhook, times) = (auto["webhook"].as_str().unwrap_or(""), &auto["times"]);
         let names = auto["names"] == true && !webhook.is_empty();
-        if auto["crash"] != true && webhook.is_empty() && times.as_array().is_none_or(|t| t.is_empty()) {
+        let desktop = crate::desktop::on();
+        let wants = |key: &str| desktop && auto[key] == true;
+        let join = wants("notifyJoin");
+        let alerting = join || wants("notifyCrash") || wants("notifyStartStop");
+        if auto["crash"] != true && webhook.is_empty() && times.as_array().is_none_or(|t| t.is_empty()) && !alerting {
             return;
         }
         // Busy means the config is being saved, or the server is being started or restarted.
         let Ok(guard) = self.lock.try_lock() else { return };
         let mut news: Vec<String> = vec![];
+        // The same news for the desktop: the switch it belongs to, and a short text.
+        let mut alerts: Vec<(&str, String)> = vec![];
         let found = self.find();
         let mut life = self.life.lock().unwrap();
         let last = life.minute.replace(now);
@@ -1163,21 +1172,30 @@ impl Panel {
                 if known.is_none_or(|k| k.0 != p.pid) {
                     let crashes = std::mem::take(&mut life.crashes);
                     *life = Life { run: Some((p.pid, p.started)), fresh: !first, minute: Some(now), crashes, ..Life::default() };
-                    if names && first {
+                    if (names || join) && first {
                         life.players = self.players_since(p.started);
                     }
                 }
                 if std::mem::take(&mut life.fresh) {
                     life.players.clear();
                     news.push("started.".into());
+                    alerts.push(("notifyStartStop", "Started.".into()));
                 }
                 // shortcut: reads the whole log each time, read only the new part if one session's log passes ~50 MB
-                let online = if names || life.due { self.players_since(p.started) } else { vec![] };
+                let online = if names || join || life.due { self.players_since(p.started) } else { vec![] };
+                if join {
+                    let came: Vec<_> = online.iter().filter(|n| !life.players.contains(n)).map(String::as_str).collect();
+                    if !came.is_empty() {
+                        alerts.push(("notifyJoin", format!("Joined: {}. {} online.", came.join(", "), online.len())));
+                    }
+                }
                 if names {
                     let missing = |a: &[String], b: &[String]| a.iter().filter(|n| !b.contains(n)).map(|n| plain(n)).collect::<Vec<_>>().join(", ");
                     let (came, left) = (missing(&online, &life.players), missing(&life.players, &online));
                     let parts = [("joined", came), ("left", left)].into_iter().filter(|p| !p.1.is_empty());
                     news.extend(parts.map(|(what, who)| format!("{what}: {who}. {} online.", online.len())));
+                }
+                if names || join {
                     life.players = online.clone();
                 }
                 if life.due && (auto["whenEmpty"] != true || online.is_empty()) {
@@ -1185,6 +1203,10 @@ impl Panel {
                     drop(life);
                     let result = self.stop_and_start();
                     self.life.lock().unwrap().fresh = false;
+                    alerts.push(match &result {
+                        Ok(_) => ("notifyStartStop", "Restarted as planned.".into()),
+                        Err((_, e)) => ("notifyCrash", format!("Could not do its planned restart: {e}")),
+                    });
                     news.push(match result {
                         Ok(_) => "restarted as planned.".into(),
                         Err((_, e)) => format!("could not do its planned restart: {}", plain(&e)),
@@ -1201,20 +1223,26 @@ impl Panel {
                 let log = self.log_since(started);
                 if std::mem::take(&mut life.asked) || log.as_ref().is_some_and(|l| ended_well(&read_lossy(l))) {
                     news.push("stopped.".into());
+                    alerts.push(("notifyStartStop", "Stopped.".into()));
                 } else {
                     life.crashes.retain(|c| c.elapsed() < CRASH_WINDOW);
                     life.crashes.push(Instant::now());
                     let often = life.crashes.len() >= MAX_CRASHES;
                     drop(life);
                     let mut text = "crashed.".to_string();
+                    let mut short = "Crashed.".to_string();
                     if auto["crash"] == true {
                         let result = if often { bad(format!("Crashed {MAX_CRASHES} times in 10 minutes, so it stays off.")) } else { self.spawn() };
                         let mut life = self.life.lock().unwrap();
                         life.fresh = false;
                         match result {
-                            Ok(_) => text += " Starting it again.",
+                            Ok(_) => {
+                                text += " Starting it again.";
+                                short += " Starting it again.";
+                            }
                             Err((_, e)) => {
                                 text += &format!(" {}", plain(&e));
+                                short += &format!(" {e}");
                                 life.note = e;
                             }
                         }
@@ -1224,6 +1252,7 @@ impl Panel {
                         text += &format!("\nLast entry in its crash log:\n```\n{why}\n```");
                     }
                     news.push(text);
+                    alerts.push(("notifyCrash", short));
                     life = self.life.lock().unwrap();
                 }
             }
@@ -1234,6 +1263,10 @@ impl Panel {
             let name = self.read_config().map_or(Value::Null, |c| c.0["game"]["name"].clone());
             let name = plain(name.as_str().unwrap_or("Arma server"));
             post(webhook, &news.iter().map(|n| format!("**{name}** {n}")).collect::<Vec<_>>().join("\n"));
+        }
+        if desktop && let Some(text) = crate::desktop::chosen(&auto, &alerts) {
+            let name = self.read_config().map_or(Value::Null, |c| c.0["game"]["name"].clone());
+            crate::desktop::notify(name.as_str().unwrap_or("Arma server"), &text);
         }
     }
 
@@ -1974,6 +2007,12 @@ impl App {
         if wanted["webhook"].is_null() {
             wanted["webhook"] = old["webhook"].clone();
         }
+        // The page doesn't know the desktop switches, so missing ones stay as they are.
+        for key in ["notifyCrash", "notifyStartStop", "notifyJoin"] {
+            if wanted[key].is_null() {
+                wanted[key] = old[key].clone();
+            }
+        }
         let new = automation(&wanted)?;
         let webhook = new["webhook"].as_str().unwrap_or("");
         if !webhook.is_empty() && new["webhook"] != old["webhook"] && !post(webhook, "Commander will post here when the server starts, stops or crashes.") {
@@ -2381,6 +2420,7 @@ impl App {
             // Wait for config saves and server restarts to finish. Arma servers are separate programs and keep running.
             let servers = app.servers.lock().unwrap();
             let _busy: Vec<_> = servers.iter().map(|p| p.lock.lock()).collect();
+            crate::desktop::remove();
             let error = become_program(&program, env::args().skip(1).filter(|a| a != "--open" && a != "--restarted").collect());
             eprintln!("Can't restart Commander: {error}");
             std::process::exit(1);
@@ -2396,6 +2436,7 @@ impl App {
             thread::sleep(Duration::from_millis(300)); // let the page get its answer
             let servers = app.servers.lock().unwrap();
             let _busy: Vec<_> = servers.iter().map(|p| p.lock.lock()).collect();
+            crate::desktop::remove();
             std::process::exit(0);
         });
         Ok(json!({"ok": true}))
@@ -2701,6 +2742,8 @@ mod tests {
 
         let auto = automation(&json!({"times": ["6:05", "06:05", "0:00"], "crash": true})).unwrap();
         assert_eq!((&auto["times"], &auto["crash"], &auto["names"]), (&json!(["00:00", "06:05"]), &json!(true), &json!(false)));
+        assert_eq!((&auto["notifyCrash"], &auto["notifyStartStop"], &auto["notifyJoin"]), (&json!(true), &json!(false), &json!(false)));
+        assert_eq!(automation(&json!({"notifyCrash": false})).unwrap()["notifyCrash"], false);
         assert!(["24:00", "6", "6:5", "-1:00"].iter().all(|t| automation(&json!({"times": [t]})).is_err()));
         assert_eq!(webhook_path("https://ptb.discord.com/api/webhooks/1/a-B_c"), Some("/api/webhooks/1/a-B_c"));
         let wrong = ["https://discord.com.evil.example/api/webhooks/1/a", "https://discord.com/api/webhooks/1/a\"\nurl", "https://discord.com/x"];

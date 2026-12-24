@@ -21,6 +21,10 @@ struct Form {
     saved_link: bool,
     drop_link: bool,
     names: bool,
+    /// Desktop alerts.
+    tell_crash: bool,
+    tell_start_stop: bool,
+    tell_join: bool,
     startup: bool,
     saving: bool,
 }
@@ -34,6 +38,9 @@ impl Form {
             when_empty: on("whenEmpty"),
             saved_link: on("webhook"),
             names: on("names"),
+            tell_crash: on("notifyCrash"),
+            tell_start_stop: on("notifyStartStop"),
+            tell_join: on("notifyJoin"),
             startup: on("startup"),
             ..Default::default()
         }
@@ -44,7 +51,8 @@ impl Form {
         let times: Vec<_> = self.times.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|t| !t.is_empty()).collect();
         let link = self.webhook.trim();
         let link = if !link.is_empty() { Some(link) } else { self.drop_link.then_some("") };
-        json!({"crash": self.crash, "times": times, "whenEmpty": self.when_empty, "webhook": link, "names": self.names, "startup": self.startup})
+        json!({"crash": self.crash, "times": times, "whenEmpty": self.when_empty, "webhook": link, "names": self.names, "startup": self.startup,
+            "notifyCrash": self.tell_crash, "notifyStartStop": self.tell_start_stop, "notifyJoin": self.tell_join})
     }
 
     fn draw(&mut self, ui: &mut Ui, w: &mut Window) {
@@ -71,7 +79,12 @@ impl Form {
             });
         }
         toggle(ui, &mut self.names, "Also post the names of players who join or leave");
-        ui.add_space(6.0);
+        ui.add_space(10.0);
+        ui.label(label("Desktop alerts"));
+        toggle(ui, &mut self.tell_crash, "When the server crashes");
+        toggle(ui, &mut self.tell_start_stop, "When it starts or stops");
+        toggle(ui, &mut self.tell_join, "When a player joins");
+        ui.add_space(10.0);
         toggle(ui, &mut self.startup, "Start Commander with this computer (for all servers)");
         ui.add_space(8.0);
         if ui.add_enabled(!self.saving, main_button("Save")).clicked() {
@@ -120,6 +133,8 @@ mod tests {
         h.get_by_label("Automation").click();
         until(&mut h, |w| w.screens.automation.form.is_some());
         h.get_by_role_and_label(Role::Switch, "Start the server again after a crash").click();
+        let form = h.state().screens.automation.form.as_ref().unwrap();
+        assert!(form.tell_crash && !form.tell_join, "a crash is told without asking for it");
         h.get_by_role_and_label(Role::TextInput, "Restart every day at").click();
         h.run_steps(3);
         h.get_by_role_and_label(Role::TextInput, "Restart every day at").type_text("18:00; 6:00");
@@ -138,6 +153,12 @@ mod tests {
         (form.saved_link, form.webhook) = (true, String::new());
         h.run_steps(5);
         shot(&mut h, "automation");
+        h.get_by_role_and_label(Role::Switch, "When a player joins").scroll_to_me();
+        h.run_steps(10);
+        h.get_by_role_and_label(Role::Switch, "When a player joins").click();
+        h.run_steps(5);
+        h.get_by_label("Remove it").scroll_to_me();
+        h.run_steps(10);
         h.get_by_label("Remove it").click();
         h.run_steps(5);
         assert_eq!(h.state().screens.automation.form.as_ref().unwrap().wanted()["webhook"], "");
@@ -150,7 +171,7 @@ mod tests {
         until(&mut h, |w| w.screens.automation.form.is_none());
         let saved: Value = serde_json::from_str(&fs::read_to_string(dir.join("servers.json")).unwrap()).unwrap();
         let text = saved.to_string();
-        assert!(text.contains(r#""crash":true"#) && text.contains(r#"["06:00","18:00"]"#), "{text}");
+        assert!(text.contains(r#""notifyJoin":true"#) && text.contains(r#""crash":true"#) && text.contains(r#"["06:00","18:00"]"#), "{text}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
