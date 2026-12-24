@@ -462,6 +462,9 @@ impl Window {
             if ui.add(button("Automation")).clicked() {
                 screens::automation::open(self);
             }
+            if ui.add(button("Saves")).clicked() {
+                screens::saves::open(self);
+            }
             if ui.add(button("Settings")).clicked() {
                 screens::settings::open(self);
             }
@@ -902,7 +905,10 @@ pub mod tests {
         fs::write(dir.join("config.json"), config.to_string()).unwrap();
         fs::write(dir.join(program), "").unwrap();
         let app = Arc::new(App::load(0, dir.join("servers.json"), &[dir.clone()]));
-        let mut h = Harness::builder().with_size([1400.0, 880.0]).with_max_steps(200).allow_missing_glyphs().wgpu().build_eframe(|c| Window::new(app, &c.egui_ctx));
+        let builder = Harness::builder().with_size([1400.0, 880.0]).with_max_steps(200).allow_missing_glyphs();
+        // Only pictures need a graphics driver, and GitHub's machines have none.
+        let builder = if env::var_os("COMMANDER_SHOTS").is_some() { builder.wgpu() } else { builder };
+        let mut h = builder.build_eframe(|c| Window::new(app, &c.egui_ctx));
         until(&mut h, |w| !w.mods.is_empty() && !w.log.is_null() && !w.state.is_null());
         (h, dir)
     }

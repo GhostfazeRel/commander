@@ -5,6 +5,7 @@ pub mod admin;
 pub mod automation;
 pub mod log;
 pub mod mods;
+pub mod saves;
 pub mod servers;
 pub mod settings;
 pub mod update;
@@ -17,6 +18,7 @@ pub struct Screens {
     pub automation: automation::State,
     pub log: log::State,
     pub mods: mods::State,
+    pub saves: saves::State,
     pub servers: servers::State,
     pub settings: settings::State,
     pub update: update::State,
@@ -34,6 +36,7 @@ pub fn draw(w: &mut Window) {
     automation::draw(w);
     log::draw(w);
     mods::draw(w);
+    saves::draw(w);
     servers::draw(w);
     settings::draw(w);
     update::draw(w);

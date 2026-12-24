@@ -11,6 +11,7 @@ PORT, HUB = 8798, 8797
 # With -logStats it writes one line of figures, in a run older than the ones the tests make.
 STAND_IN = r"""fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let _ = std::fs::write("launch-args.txt", args[1..].join("\n"));
     if let (true, Some(at)) = (args.iter().any(|a| a == "-logStats"), args.iter().position(|a| a == "-profile")) {
         let run = std::path::Path::new(&args[at + 1]).join("logs/logs_2000-01-01_00-00-00");
         std::fs::create_dir_all(&run).unwrap();
@@ -133,7 +134,7 @@ def lan_game():
     options = call("lan")["options"].split()
     assert options[:4] == ["-rconIpAdress", "127.0.0.1", "-rconPort", "19998"] and call("lan")["options"].split() == options
     password = options[5]
-    playing = subprocess.Popen([game], env=dict(os.environ, STEAM_COMPAT_DATA_PATH=str(PROTON)))
+    playing = subprocess.Popen([game], cwd=tmp, env=dict(os.environ, STEAM_COMPAT_DATA_PATH=str(PROTON)))
     try:
         time.sleep(1.2)
         menu = f"10:00:00.000 ENGINE       : CLI Params: -rconPassword {password}\n10:00:01.000 ENGINE       : Game destroyed.\n"
@@ -153,9 +154,9 @@ def lan_game():
             f.write("10:00:03.000 half")
         assert call(f"lines{lan}&run={logs.name}&from={lines['next']}")["text"] == "", "half a line waits"
         log.write_text(hosting)
-        for path, body in {"start": {}, "stop": {}, "kill": {}, "restart": {}, "mods": {}, "mods/add": {}, "mods/import": {}, "auto": {}, "settings": {}, "presets": {}, "updates": {}, "restore": {}, "admin/enable": {}}.items():
+        for path, body in {"start": {}, "stop": {}, "kill": {}, "restart": {}, "mods": {}, "mods/add": {}, "mods/import": {}, "auto": {}, "settings": {}, "presets": {}, "updates": {}, "restore": {}, "admin/enable": {}, "saves": {}}.items():
             call(path + lan, body, fails="only works on dedicated servers")
-        for path in ("mods", "backups", "auto", "settings", "scenarios", "presets"):
+        for path in ("mods", "backups", "auto", "settings", "scenarios", "presets", "saves"):
             call(path + lan, fails="only works on dedicated servers")
         call("admin" + lan, {"action": "players"}, fails="add the line there to Steam")
         commands = []
@@ -233,6 +234,39 @@ def install():
     call("job/update" + fresh, {})
     until("update finds nothing new", lambda: "already up to date" in job()["text"])
     call("servers/forget", {"id": job()["server"]})
+
+
+def save_games():
+    scenario, uid = "{59AD59368755F41A}Missions/21_GM_Eden.conf", "af3289fd-6aa5-4cb4-8fbd-3d56aa28b801"
+    save = folder / "profile/profile/.save/game/59AD59368755F41A-21-GM-Eden/playthrough000/savepoint007"
+    (save / "WorldState").mkdir(parents=True)
+    (save / "WorldState/w.blob").write_text("world")
+    (save / "meta-info.json").write_text(json.dumps({"m_Id": uid, "m_iSavedAtUnix": 1795026385, "m_sMissionResource": scenario}))
+    act = lambda action, id, **kw: call("saves" + server, {"action": action, "id": id}, **kw)
+    listed = call("saves" + server)
+    (first,) = listed["saves"]
+    assert first["scenario"] == "Game Master Everon" and first["time"] == 1795026385 and not listed["backups"], listed
+    act("start", first["id"], fails="Pick that scenario")
+    config.write_text(json.dumps({"game": {"name": "Stand-in", "scenarioId": scenario}}))
+    act("backup", "../..", fails="No such save")
+    backup = act("backup", first["id"])["backup"]
+    (save / "WorldState/w.blob").write_text("changed")
+    args = folder / "launch-args.txt"
+    args.unlink(missing_ok=True)
+    act("start", first["id"])
+    until("server starts from the chosen save", lambda: args.read_text().split("\n")[-2:] == ["-loadSessionSave", uid])
+    act("restore", backup, fails="Stop the server first")
+    args.unlink()
+    call("restart" + server, {})
+    until("a restart loads no old save", lambda: "-config" in args.read_text() and "-loadSessionSave" not in args.read_text())
+    call("stop" + server, {})
+    until("server stopped", lambda: not state()["running"])
+    assert act("restore", backup)["replaced"] and (save / "WorldState/w.blob").read_text() == "world"
+    act("delete", backup)
+    assert len(call("saves" + server)["backups"]) == 1
+    config.write_bytes(original)
+    shutil.rmtree(folder / "profile/profile")
+    print("ok: save games", flush=True)
 
 
 def automation():
@@ -419,6 +453,7 @@ try:
 
     call("stop" + server, {})
     until("server stopped before the automation test", lambda: not state()["running"])
+    save_games()
     automation()
     call("start" + server, {})
     install()
