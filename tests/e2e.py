@@ -126,7 +126,7 @@ def lan_game():
     options = call("lan")["options"].split()
     assert options[:4] == ["-rconIpAdress", "127.0.0.1", "-rconPort", "19998"] and call("lan")["options"].split() == options
     password = options[5]
-    playing = subprocess.Popen([game], env=dict(os.environ, STEAM_COMPAT_DATA_PATH=str(PROTON)))
+    playing = subprocess.Popen([game], cwd=tmp, env=dict(os.environ, STEAM_COMPAT_DATA_PATH=str(PROTON)))
     try:
         time.sleep(1.2)
         menu = f"10:00:00.000 ENGINE       : CLI Params: -rconPassword {password}\n10:00:01.000 ENGINE       : Game destroyed.\n"
