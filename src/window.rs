@@ -565,10 +565,10 @@ impl Window {
                 ui.set_min_height(36.0);
                 ui.label(label(&format!("Mods {on}/{}", self.mods.len())));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add_enabled(!self.checking && on > 0, button(if self.checking { "Checking…" } else { "Check for updates" })).clicked() {
+                    if ui.add_enabled(!self.checking && on > 0, button(if self.checking { "Checking…" } else { "Check updates" })).clicked() {
                         self.check_updates();
                     }
-                    if ui.add(button("Share list")).clicked() {
+                    if ui.add(button("Share")).clicked() {
                         screens::mods::open_share(self);
                     }
                     if ui.add(button("Presets")).clicked() {
