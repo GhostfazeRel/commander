@@ -118,6 +118,7 @@ pub fn screen(ctx: &Context, title: &str, width: f32, add: impl FnOnce(&mut Ui))
     let modal = Modal::new(Id::unique(title)).frame(frame).backdrop_color(Color32::from_black_alpha(170)).show(ctx, |ui| {
         let room = ctx.content_rect().size() - vec2(120.0, 120.0);
         ui.set_width(width.min(room.x));
+        ui.set_max_height(room.y); // else egui stops a screen at 400 high
         ui.horizontal(|ui| {
             ui.set_min_height(36.0);
             ui.label(label(title));
