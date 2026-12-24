@@ -2139,7 +2139,8 @@ impl App {
             let output = child.stdout.take().expect("stdout is piped");
             for line in std::io::BufReader::new(output).split(b'\n').map_while(Result::ok) {
                 let line = String::from_utf8_lossy(&line);
-                let line = line.rsplit('\r').find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+                let line = line.rsplit('\r').find(|l| !l.trim().is_empty()).unwrap_or("").replace("\x1b[0m", ""); // it resets the text colour a lot
+                let line = line.trim();
                 if let Some((text, percent)) = steam_progress(line) {
                     worked |= percent.is_some();
                     let mut job = self.job.lock().unwrap();

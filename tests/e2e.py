@@ -175,7 +175,7 @@ fn main() {
     let program = format!("ArmaReforgerServer{}", env::consts::EXE_SUFFIX);
     let here = env::current_exe().unwrap().with_file_name(&program);
     if !here.with_file_name("ready").exists() { fs::write(here.with_file_name("ready"), "").unwrap(); return println!("[  0%] Downloading update (0 of 1 KB)..."); }
-    if dir.join(&program).exists() { return println!("Success! App '1874900' already up to date."); }
+    if dir.join(&program).exists() { return println!("\\x1b[0mSuccess! App '1874900' already up to date."); }
     fs::create_dir_all(dir.join("steamapps")).unwrap();
     for i in 0..if dir.join("steamapps/half").exists() { 2 } else { 300 } {
         println!(" Update state (0x61) downloading, progress: {i}.50 ({i}000000000 / 12000000000)");
@@ -184,7 +184,7 @@ fn main() {
         sleep(Duration::from_millis(200));
     }
     fs::copy(here, dir.join(&program)).unwrap();
-    println!("Success! App '1874900' fully installed.");
+    println!("\\x1b[0mSuccess! App '1874900' fully installed.");
 }"""
 
 
