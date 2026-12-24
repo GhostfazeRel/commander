@@ -1065,10 +1065,11 @@ impl Panel {
     fn start(&self) -> Res<Value> {
         let _guard = self.lock.lock().unwrap();
         self.life.lock().unwrap().crashes.clear();
-        self.spawn()
+        self.spawn(None)
     }
 
-    fn spawn(&self) -> Res<Value> {
+    /// `save` is the id of a save to load, for this start only. Restarts by Commander don't have it.
+    fn spawn(&self, save: Option<&str>) -> Res<Value> {
         let busy = BUSY_FOLDER.lock().unwrap(); // held until the end, so an update can't begin while we start
         if busy.as_ref() == Some(&self.dir) {
             return Err((409, "The server is being updated. Start it when that is done.".into()));
@@ -1085,7 +1086,7 @@ impl Panel {
             .arg(&self.config)
             .arg("-profile")
             .arg(&self.profile)
-            .args(self.args.split_whitespace())
+            .args(launch_args(&self.args, save))
             .current_dir(&self.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1126,7 +1127,7 @@ impl Panel {
             }
             thread::sleep(Duration::from_millis(250));
         }
-        self.spawn()
+        self.spawn(None)
     }
 
     /// The log of a run that began at `started`. The newest log can still be the previous run's.
@@ -1204,7 +1205,7 @@ impl Panel {
                     drop(life);
                     let mut text = "crashed.".to_string();
                     if auto["crash"] == true {
-                        let result = if often { bad(format!("Crashed {MAX_CRASHES} times in 10 minutes, so it stays off.")) } else { self.spawn() };
+                        let result = if often { bad(format!("Crashed {MAX_CRASHES} times in 10 minutes, so it stays off.")) } else { self.spawn(None) };
                         let mut life = self.life.lock().unwrap();
                         life.fresh = false;
                         match result {
@@ -1965,6 +1966,256 @@ impl App {
     }
 }
 
+// ---------- save games ----------
+
+/// The launch option that loads one certain save, by the id in its meta-info.json.
+const LOAD_SAVE: &str = "-loadSessionSave";
+
+/// One savepoint folder. The game keeps everything about a save in it.
+struct Save {
+    /// "scenario/playthroughNNN/savepointNNN".
+    id: String,
+    path: PathBuf,
+    meta: Value,
+    time: u64,
+    size: u64,
+}
+
+impl Save {
+    fn row(&self) -> Value {
+        let mut parts = self.id.split('/').skip(1);
+        let mut number = |prefix: &str| parts.next().and_then(|p| p.strip_prefix(prefix)?.parse::<u32>().ok());
+        let (playthrough, number) = (number("playthrough"), number("savepoint"));
+        let mission = self.meta["m_sMissionResource"].as_str().unwrap_or("");
+        let scenario = if mission.is_empty() { self.id.split('/').next().unwrap_or("").into() } else { scenario_name(mission) };
+        json!({"id": self.id, "scenario": scenario, "playthrough": playthrough, "number": number, "time": self.time, "size": self.size})
+    }
+}
+
+/// The real folders in `dir` whose names start with `prefix`. Links are left out, so nothing outside is ever reached.
+fn folders_in(dir: &Path, prefix: &str) -> Vec<(String, PathBuf)> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
+        .filter(|(name, _)| name.starts_with(prefix) && !name.starts_with('.'))
+        .collect()
+}
+
+fn folder_size(dir: &Path) -> u64 {
+    let size = |e: fs::DirEntry| match e.metadata() {
+        Ok(m) if m.is_dir() => folder_size(&e.path()),
+        Ok(m) if m.is_file() => m.len(),
+        _ => 0,
+    };
+    fs::read_dir(dir).into_iter().flatten().flatten().map(size).sum()
+}
+
+/// Every save under a ".save/game" folder, or a copy of it, newest first.
+fn savepoints(root: &Path) -> Vec<Save> {
+    let mut out = vec![];
+    for (scenario, dir) in folders_in(root, "") {
+        for (playthrough, dir) in folders_in(&dir, "playthrough") {
+            for (savepoint, path) in folders_in(&dir, "savepoint") {
+                let file = path.join("meta-info.json");
+                if !fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
+                    continue; // not written completely
+                }
+                let Ok(meta) = serde_json::from_str::<Value>(read_lossy(&file).trim_start_matches('\u{feff}')) else { continue };
+                let time = meta["m_iSavedAtUnix"].as_u64().unwrap_or(mtime(&file) as u64);
+                out.push(Save { id: format!("{scenario}/{playthrough}/{savepoint}"), size: folder_size(&path), path, meta, time });
+            }
+        }
+    }
+    out.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| b.id.cmp(&a.id)));
+    out
+}
+
+fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let (kind, target) = (entry.file_type()?, to.join(entry.file_name()));
+        if kind.is_dir() {
+            copy_folder(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), target)?;
+        } else {
+            return Err(std::io::Error::other("there is a link in the save folder"));
+        }
+    }
+    Ok(())
+}
+
+/// The person's start options, with the save to load for this one start in place of their own.
+fn launch_args<'a>(own: &'a str, save: Option<&'a str>) -> Vec<&'a str> {
+    let mut out = vec![];
+    let mut words = own.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        if save.is_some() && word.eq_ignore_ascii_case(LOAD_SAVE) {
+            words.next_if(|w| !w.starts_with('-'));
+        } else {
+            out.push(word);
+        }
+    }
+    if let Some(id) = save {
+        out.extend([LOAD_SAVE, id]);
+    }
+    out
+}
+
+impl Panel {
+    fn save_root(&self) -> PathBuf {
+        self.profile.join("profile").join(".save").join("game")
+    }
+
+    /// Commander's own copies, where the game never looks and never deletes.
+    fn save_backups(&self) -> PathBuf {
+        self.profile.join("commander-saves")
+    }
+
+    /// Backups by their folder name, newest first. Each holds one save.
+    fn backed_up(&self) -> Vec<(String, f64, Save)> {
+        let found = folders_in(&self.save_backups(), "").into_iter();
+        let mut out: Vec<_> = found.filter_map(|(name, dir)| Some((name, mtime(&dir), savepoints(&dir).pop()?))).collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        out
+    }
+
+    fn list_saves(&self) -> Res<Value> {
+        let config = self.read_config()?.0;
+        let now = config["game"]["scenarioId"].as_str().unwrap_or("");
+        let row = |s: &Save| {
+            let mut row = s.row();
+            row["current"] = json!(s.meta["m_sMissionResource"].as_str().is_some_and(|m| m.eq_ignore_ascii_case(now)));
+            row
+        };
+        let saves: Vec<_> = savepoints(&self.save_root()).iter().map(row).collect();
+        let backups: Vec<_> = self
+            .backed_up()
+            .into_iter()
+            .map(|(name, made, save)| {
+                let mut out = row(&save);
+                (out["save"], out["id"], out["made"]) = (out["id"].take(), json!(name), json!(made));
+                out
+            })
+            .collect();
+        Ok(json!({"saves": saves, "backups": backups}))
+    }
+
+    /// Copy a save into a new backup and give the backup's name. It only gets that name when it is complete.
+    fn back_up(&self, save: &Save) -> Res<String> {
+        let all = self.save_backups();
+        let stem = stamp(epoch(SystemTime::now()) as u64);
+        let mut name = stem.clone();
+        let mut n = 2;
+        while all.join(&name).exists() {
+            name = format!("{stem}-{n}");
+            n += 1;
+        }
+        let half = all.join(format!(".{name}"));
+        let _ = fs::remove_dir_all(&half);
+        let target = half.join(&save.id);
+        let copied = fs::create_dir_all(target.parent().expect("a save id has folders"))
+            .and_then(|_| copy_folder(&save.path, &target))
+            .and_then(|_| fs::rename(&half, all.join(&name)));
+        if let Err(e) = copied {
+            let _ = fs::remove_dir_all(&half);
+            return Err(fail("Can't back up the save, so nothing was changed")(e));
+        }
+        Ok(name)
+    }
+
+    /// Put a backup back where it came from. Gives the name of the backup of what was there.
+    fn restore_save(&self, backup: &Save) -> Res<Option<String>> {
+        let root = self.save_root();
+        let mut target = root.clone();
+        for part in backup.id.split('/') {
+            target.push(part);
+            if fs::symlink_metadata(&target).is_ok_and(|m| !m.is_dir()) {
+                return bad("The save folder has a link or a file where a folder belongs.");
+            }
+        }
+        let replaced = match savepoints(&root).into_iter().find(|s| s.id == backup.id) {
+            Some(there) => Some(self.back_up(&there)?),
+            // A folder without a readable meta-info.json is not a save we can back up.
+            None if target.exists() => return bad(format!("{} is damaged or still being written. Move it away first.", backup.id)),
+            None => None,
+        };
+        let parent = target.parent().expect("a save id has folders");
+        let (new, old) = (parent.join(".commander-new"), parent.join(".commander-old"));
+        let swap = || {
+            fs::create_dir_all(parent)?;
+            for left in [&new, &old] {
+                if left.exists() {
+                    fs::remove_dir_all(left)?;
+                }
+            }
+            copy_folder(&backup.path, &new)?;
+            if target.exists() {
+                fs::rename(&target, &old)?;
+            }
+            fs::rename(&new, &target).inspect_err(|_| drop(fs::rename(&old, &target)))
+        };
+        let done = swap();
+        let _ = fs::remove_dir_all(&new);
+        done.map_err(fail("Can't restore the save"))?;
+        let _ = fs::remove_dir_all(&old);
+        Ok(replaced)
+    }
+
+    /// Whether any server writes into our profile folder, also one with another config or one that is not listed.
+    fn profile_in_use(&self) -> bool {
+        let Ok(profile) = fs::canonicalize(&self.profile) else { return false };
+        processes().processes().values().any(|p| {
+            let args = p.cmd();
+            let name = args.first().and_then(|a| Path::new(a).file_name());
+            let used = args.iter().position(|a| a.eq_ignore_ascii_case("-profile")).and_then(|i| args.get(i + 1));
+            name.is_some_and(|n| n.to_string_lossy().starts_with(SERVER))
+                && used.is_some_and(|u| fs::canonicalize(p.cwd().unwrap_or(&self.dir).join(u)).is_ok_and(|u| u == profile))
+        })
+    }
+
+    fn change_saves(&self, body: &Value) -> Res<Value> {
+        let _guard = self.lock.lock().unwrap();
+        let action = body["action"].as_str().unwrap_or("");
+        // Only ids we listed ourselves are used, so a path can't escape the folder.
+        let id = body["id"].as_str().unwrap_or("");
+        let save = || savepoints(&self.save_root()).into_iter().find(|s| s.id == id).ok_or((400, "No such save.".to_string()));
+        let backup = || self.backed_up().into_iter().find(|b| b.0 == id).ok_or((400, "No such backup.".to_string()));
+        match action {
+            "backup" => Ok(json!({"backup": self.back_up(&save()?)?})),
+            "restore" => {
+                let (_, _, save) = backup()?;
+                if self.find().is_some() || self.profile_in_use() {
+                    return Err((409, "Stop the server first.".into()));
+                }
+                Ok(json!({"ok": true, "replaced": self.restore_save(&save)?}))
+            }
+            "delete" => {
+                let (name, ..) = backup()?;
+                fs::remove_dir_all(self.save_backups().join(name)).map_err(fail("Can't delete the backup"))?;
+                Ok(json!({"ok": true}))
+            }
+            "start" => {
+                let save = save()?;
+                let uid = save.meta["m_Id"].as_str().unwrap_or("");
+                if uid.len() != 36 || !uid.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+                    return bad("That save has no ID, so the server can't be told to load it.");
+                }
+                let config = self.read_config()?.0;
+                let mission = save.meta["m_sMissionResource"].as_str().unwrap_or("");
+                if !config["game"]["scenarioId"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(mission)) {
+                    return bad(format!("That save is from {}. Pick that scenario in Settings first.", scenario_name(mission)));
+                }
+                self.life.lock().unwrap().crashes.clear();
+                self.spawn(Some(uid))
+            }
+            _ => bad("Unknown action."),
+        }
+    }
+}
+
 // ---------- install and update Arma servers ----------
 
 /// What a line of SteamCMD's output means for the person waiting: a text, and how far it is.
@@ -2406,6 +2657,7 @@ pub fn call(app: &Arc<App>, url: &str, body: Option<&Value>) -> Res<Value> {
             "state" => any()?.state(),
             "mods" => panel()?.list_mods(),
             "backups" => panel()?.list_backups(),
+            "saves" => panel()?.list_saves(),
             "log" => any()?.log(param("run")),
             "lines" => any()?.lines(param("run"), param("from")),
             "settings" => panel()?.settings(),
@@ -2431,6 +2683,7 @@ pub fn call(app: &Arc<App>, url: &str, body: Option<&Value>) -> Res<Value> {
         "mods" => panel()?.change_mods(body),
         "updates" => panel()?.updates(),
         "restore" => panel()?.restore(body),
+        "saves" => panel()?.change_saves(body),
         "admin/enable" => panel()?.enable_admin(app.free_rcon_port()),
         "admin" => any()?.admin(body),
         "start" => panel()?.start(),
@@ -2771,6 +3024,71 @@ mod tests {
         assert_eq!(hosting(&format!("{menu}{host}00:10:00.000 ENGINE       : Game destroyed.\n")), None);
         assert_eq!(hosting(&format!("{host}00:10:00.000 NETWORK      : Starting RPL client, number of addresses\n")), None);
         assert_eq!(menu.lines().find_map(clock), Some(85800.5));
+    }
+
+    #[test]
+    fn saves_are_listed_backed_up_and_restored() {
+        let p = panel("saves");
+        let mission = "{59AD59368755F41A}Missions/21_GM_Eden.conf";
+        let save = |number: u32, world: &str| {
+            let dir = p.save_root().join(format!("Eden/playthrough000/savepoint{number:03}"));
+            fs::create_dir_all(dir.join("WorldState")).unwrap();
+            fs::write(dir.join("WorldState/a.blob"), world).unwrap();
+            let meta = json!({"m_Id": format!("{number:036}"), "m_iSavedAtUnix": 1000 + number, "m_sMissionResource": mission});
+            fs::write(dir.join("meta-info.json"), to_text(&meta)).unwrap();
+            dir
+        };
+        let (old, _) = (save(1, "old world"), save(2, "newer"));
+        fs::create_dir_all(p.save_root().join("Eden/playthrough000/savepoint003")).unwrap(); // half written
+        let list = p.list_saves().unwrap();
+        let id = "Eden/playthrough000/savepoint001";
+        assert_eq!((&list["saves"][1]["id"], &list["saves"][1]["number"], &list["saves"][1]["time"]), (&json!(id), &json!(1), &json!(1001)));
+        assert_eq!((list["saves"].as_array().unwrap().len(), &list["saves"][0]["current"]), (2, &json!(false)));
+        let act = |action: &str, id: &str| p.change_saves(&json!({"action": action, "id": id}));
+        for bad_id in ["", "..", "../..", "Eden/playthrough000/../playthrough000/savepoint001", "Eden/playthrough000/savepoint003", p.dir.to_str().unwrap()] {
+            for action in ["backup", "restore", "delete", "start"] {
+                assert!(act(action, bad_id).is_err(), "{action} {bad_id}");
+            }
+        }
+        assert!(act("delete", id).is_err(), "the server's own saves stay");
+        assert!(act("start", id).unwrap_err().1.contains("Pick that scenario"));
+
+        let backup = act("backup", id).unwrap()["backup"].as_str().unwrap().to_string();
+        fs::write(old.join("WorldState/a.blob"), "changed").unwrap();
+        let replaced = act("restore", &backup).unwrap()["replaced"].as_str().unwrap().to_string();
+        assert_eq!(fs::read_to_string(old.join("WorldState/a.blob")).unwrap(), "old world");
+        let kept = p.save_backups().join(&replaced).join(id);
+        assert_eq!(fs::read_to_string(kept.join("WorldState/a.blob")).unwrap(), "changed");
+        assert_eq!(folders_in(&p.save_root().join("Eden/playthrough000"), "").len(), 3, "no temporary folder stays");
+        fs::remove_dir_all(&old).unwrap();
+        assert!(act("restore", &backup).unwrap()["replaced"].is_null() && old.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            std::os::unix::fs::symlink(&p.dir, p.save_root().join("Link")).unwrap();
+            assert_eq!(p.list_saves().unwrap()["saves"].as_array().unwrap().len(), 2);
+            // A process that looks like the server.
+            let mut fake = Command::new("sh");
+            fake.arg0(SERVER).args(["-c", "sleep 30; :", "-config"]).arg(&p.config);
+            let mut running = fake.spawn().unwrap();
+            thread::sleep(Duration::from_millis(200));
+            let refused = act("restore", &backup);
+            running.kill().unwrap();
+            running.wait().unwrap();
+            assert_eq!(refused.unwrap_err().0, 409);
+        }
+        act("delete", &backup).unwrap();
+        assert_eq!(p.list_saves().unwrap()["backups"].as_array().unwrap().len(), 1);
+        fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    #[test]
+    fn a_chosen_save_replaces_the_own_option_once() {
+        let own = "-maxFPS 60 -loadsessionsave abc -logStats";
+        assert_eq!(launch_args(own, None), ["-maxFPS", "60", "-loadsessionsave", "abc", "-logStats"]);
+        assert_eq!(launch_args(own, Some("x")), ["-maxFPS", "60", "-logStats", "-loadSessionSave", "x"]);
+        assert_eq!(launch_args("-loadSessionSave -logStats", Some("x")), ["-logStats", "-loadSessionSave", "x"]);
     }
 
     #[test]
