@@ -7,6 +7,9 @@ server and opens in your browser.
 - **Mods:** search the Arma Workshop and add mods together with the mods they need, turn them on or off, change versions, update them. Warns when another mod still needs one.
 - **Problems:** errors that the 5 runs before did not have come first, and the crash reason is shown at the top.
 - **Undo:** every save first copies the config. Restore any copy with one click.
+- **Automation:** start the server again after a crash, restart it at set times (also only once nobody is playing), and post to Discord when it starts, stops or crashes.
+- **Share mod lists:** copy yours as text, or paste a friend's and see what changes first.
+- **Full log:** follow it live, search it, or show only the errors.
 - **Admin:** list, kick, ban and unban players.
 - **Several servers:** switch between them, also when they share one folder and only the config differs.
 - **LAN games (beta):** host from the game's own menu and the game shows up in Commander by itself, see [below](#lan-games-beta).
@@ -59,6 +62,14 @@ options in Steam once. It turns on the game's remote admin with a random passwor
 
 This was built from the game's logs and program, and not yet tried with a real hosted game. If something doesn't work, please open an issue.
 
+## Automation
+
+Open **Automation** in Commander. It works while Commander is running, also with the page closed, so there is a switch to start Commander with the computer.
+
+- **After a crash** the server starts again, but stays off after 3 crashes in 10 minutes. Stop the server with Commander's own button: a server that is killed in another way counts as crashed.
+- **Planned restarts** use the computer's own time, and don't warn the players first.
+- **Discord** needs a webhook link of your channel. Crash messages contain the last entry of the crash log. Player names are only posted if you turn that on.
+
 ## Server on another machine
 
 Run Commander there, then connect from your own computer and open http://127.0.0.1:8791:
@@ -75,7 +86,7 @@ Rented servers that only give you a web page are not supported.
 - Changes apply after a server restart.
 - "Turn on admin controls" adds an `rcon` block to the config with a random password, reachable from that machine only.
 - Server passwords are never sent to the page (only the LAN game line shows its own password), but config backups (`<config>.bak-panel-<date>`) contain them, like the config itself.
-- Your server list is in `~/.config/commander/servers.json`, on Windows in `%APPDATA%\commander\servers.json`. The LAN game password is in `lan-password.txt` next to it. Turned-off mods are kept in `panel-mods-off*.json` next to the config.
+- Your server list, with the Discord links, is in `~/.config/commander/servers.json`, on Windows in `%APPDATA%\commander\servers.json`. The LAN game password is in `lan-password.txt` next to it. Turned-off mods are kept in `panel-mods-off*.json` next to the config.
 - Another port: `commander --port 9000`.
 
 Tests: `cargo test` and `python3 tests/e2e.py`. Neither starts an Arma server.

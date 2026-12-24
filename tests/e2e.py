@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the real program against a stand-in server, a stand-in game that hosts, and a pretend GitHub, on Linux and Windows.
 No Arma server or game is started. Usage: python3 tests/e2e.py"""
-import hashlib, http.server, json, os, pathlib, platform, shutil, socket, struct, subprocess, sys, tempfile, threading, time, zlib
+import datetime, hashlib, http.server, json, os, pathlib, platform, shutil, socket, struct, subprocess, sys, tempfile, threading, time, zlib
 import urllib.error, urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -53,6 +53,7 @@ new = build("9.9.9")
 program = tmp / f"commander{EXE}"
 shutil.copy(build("0.0.1"), program)
 damaged = True
+posts = []  # what Discord got
 
 
 class Hub(http.server.BaseHTTPRequestHandler):
@@ -72,6 +73,16 @@ class Hub(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        ok = self.path == "/api/webhooks/1/good-token"
+        if ok:
+            assert self.headers["Content-Type"] == "application/json" and body["allowed_mentions"] == {"parse": []}
+            posts.append(body["content"])
+        self.send_response(204 if ok else 404)
+        self.end_headers()
 
 
 threading.Thread(target=http.server.HTTPServer(("127.0.0.1", HUB), Hub).serve_forever, daemon=True).start()
@@ -124,10 +135,15 @@ def lan_game():
         until("LAN game shows up", listed)
         state = call("state" + lan)
         assert state["running"] and state["players"] == ["Greg"] and state["port"] == 2001 and state["uptime"] < 60, state
-        assert "Starting RPL server" in call("log" + lan)["tail"] and password not in call("log" + lan)["tail"]
-        for path, body in {"start": {}, "stop": {}, "kill": {}, "restart": {}, "mods": {}, "mods/add": {}, "updates": {}, "restore": {}, "admin/enable": {}}.items():
+        lines = call(f"lines{lan}&run={logs.name}&from=0")
+        assert "Starting RPL server" in lines["text"] and password not in lines["text"] and lines["next"] == log.stat().st_size
+        with log.open("a") as f:
+            f.write("10:00:03.000 half")
+        assert call(f"lines{lan}&run={logs.name}&from={lines['next']}")["text"] == "", "half a line waits"
+        log.write_text(hosting)
+        for path, body in {"start": {}, "stop": {}, "kill": {}, "restart": {}, "mods": {}, "mods/add": {}, "mods/import": {}, "auto": {}, "updates": {}, "restore": {}, "admin/enable": {}}.items():
             call(path + lan, body, fails="only works on dedicated servers")
-        for path in ("mods", "backups"):
+        for path in ("mods", "backups", "auto"):
             call(path + lan, fails="only works on dedicated servers")
         call("admin" + lan, {"action": "players"}, fails="add the line there to Steam")
         commands = []
@@ -146,6 +162,79 @@ def lan_game():
     finally:
         playing.kill()
     print("ok: LAN game", flush=True)
+
+
+def automation():
+    hook = f"http://127.0.0.1:{HUB}/api/webhooks/1/good-token"
+    logs = folder / "profile/logs"
+    pid = lambda: int(subprocess.run(["powershell", "-c", "(Get-Process ArmaReforgerServer).Id"], capture_output=True, text=True).stdout) if WINDOWS \
+        else int(subprocess.run(["pgrep", "-f", str(folder / "ArmaReforgerServer")], capture_output=True, text=True).stdout.split()[0])
+    kill = lambda: subprocess.run(["taskkill", "/F", "/PID", str(pid())] if WINDOWS else ["kill", "-9", str(pid())], check=True, capture_output=True)
+
+    def run_log(name, text, crash=""):
+        (logs / name).mkdir(parents=True)
+        (logs / name / "console.log").write_text(text)
+        (logs / name / "crash.log").write_text(crash)
+
+    call("auto" + server, {"times": ["25:00"]}, fails="not a time")
+    call("auto" + server, {"webhook": "https://evil.example/api/webhooks/1/x"}, fails="not a Discord webhook")
+    call("auto" + server, {"webhook": hook.replace("good", "bad")}, fails="didn't accept")
+    assert call("auto" + server) == {"crash": False, "times": [], "whenEmpty": False, "names": False, "webhook": False, "startup": False}
+    call("auto" + server, {"crash": True, "webhook": hook, "names": True, "startup": True})
+    assert "will post here" in posts.pop()
+    saved = call("auto" + server)
+    assert saved["webhook"] is True and saved["startup"] and "good-token" not in json.dumps([saved, call("servers"), call("state" + server)])
+    call("auto" + server, {"crash": True, "names": True, "startup": False})
+    assert not call("auto" + server)["startup"] and call("auto" + server)["webhook"], "leaving the link out keeps it"
+    entry = next(s for s in call("servers") if s["id"] in server)
+    call("servers", {k: entry[k] for k in ("id", "dir", "config", "profile", "args")})
+    assert call("auto" + server)["crash"], "editing a server keeps its automation"
+
+    time.sleep(6)
+    said = lambda text: any(text in p for p in posts)
+    call("start" + server, {})
+    until("Discord hears about the start", lambda: said("**Stand-in** started."))
+    run_log("logs_2026-01-02_10-00-00", "10:00:00.000 NETWORK      : ### Connecting player: connectionID=1, Name=Al_\n",
+            "\n-----\nold\n\n-----\n01.01 2026 10:00:00\nCan't compile \"Game\"!\nRuntime mode\n")
+    until("Discord hears who joined", lambda: said(r"**Stand-in** joined: Al\_. 1 online."))
+    for n in (1, 2):
+        old = pid()
+        kill()
+        until(f"starts again after crash {n}", lambda: state()["running"] and pid() != old, 25)
+        time.sleep(6)
+    crash = next(p for p in posts if "crashed." in p)
+    assert "Starting it again." in crash and "Can't compile" in crash and "old" not in crash, crash
+    kill()
+    until("gives up after 3 crashes", lambda: "stays off" in state()["note"], 25)
+    assert not state()["running"]
+
+    posts.clear()
+    soon = datetime.datetime.now() + datetime.timedelta(minutes=1)
+    call("auto" + server, {"crash": True, "whenEmpty": True, "times": [soon.strftime("%H:%M")]})
+    call("start" + server, {})
+    until("server runs for its planned restart", lambda: state()["running"])
+    old = pid()
+    time.sleep(1.2)
+    joined = "10:00:00.000 NETWORK      : ### Connecting player: connectionID=1, Name=Al\n"
+    run_log("logs_2026-01-03_09-00-00", joined)
+    time.sleep(max(0, (soon.replace(second=0) - datetime.datetime.now()).total_seconds()) + 13)
+    assert pid() == old, "a planned restart waits for the players"
+    (logs / "logs_2026-01-03_09-00-00/console.log").write_text(joined + "10:05:00.000 NETWORK      : Player disconnected: connectionID=1\n")
+    until("restarts as planned once nobody plays", lambda: said("restarted as planned") and pid() != old, 30)
+
+    time.sleep(6)
+    run_log("logs_2026-01-03_10-00-00", "x\n10:00:00.000  RPL          : Replication finished.\n")
+    kill()
+    until("a normal end is not a crash", lambda: said("stopped."), 25)
+    call("start" + server, {})
+    time.sleep(6)
+    call("stop" + server, {})
+    time.sleep(12)
+    assert not state()["running"], "a server that someone stopped stays off"
+    call("auto" + server, {"webhook": ""})
+    assert call("auto" + server)["webhook"] is False
+    shutil.rmtree(logs)
+    print("ok: automation", flush=True)
 
 
 folder = tmp / "my server"
@@ -186,7 +275,22 @@ try:
     call("restore" + server, {"rev": backups["rev"], "name": backups["backups"][0]["name"]})
     assert config.read_bytes() == original
     print("ok: mods, backup and undo", flush=True)
+    rev = call("mods" + server)["rev"]
+    shared = json.dumps({"mods": [mods[2] | {"version": "2.0"}, {"modId": "d" * 16, "name": "New"}]})[1:-1] + ","
+    seen = call("mods/import" + server, {"rev": rev, "text": shared})
+    assert seen["changes"] == {"on": ["New"], "off": ["Mod A", "Mod B"], "versions": 1, "settings": False} and config.read_bytes() == original, seen
+    call("mods/import" + server, {"rev": rev, "text": "hello"}, fails="not a mod list")
+    call("mods/import" + server, {"rev": rev, "text": shared, "apply": True})
+    assert [m["modId"][0] for m in call("mods" + server)["mods"] if m["on"]] == ["C", "D"]
+    backups = call("backups" + server)
+    call("restore" + server, {"rev": backups["rev"], "name": backups["backups"][0]["name"]})
+    assert config.read_bytes() == original
+    print("ok: shared mod list", flush=True)
 
+    call("stop" + server, {})
+    until("server stopped before the automation test", lambda: not state()["running"])
+    automation()
+    call("start" + server, {})
     call("restart" + server, {})
     until("server restarted", lambda: state()["running"] and state()["uptime"] < 10)
 

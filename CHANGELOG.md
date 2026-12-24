@@ -2,6 +2,19 @@
 
 `+` added, `=` changed, `-` removed
 
+## 0.3.0
+
+```diff
++ Start the server again after a crash, up to 3 times in 10 minutes
++ Restart the server every day at the times you pick, also only once nobody is playing
++ Discord alerts when the server starts, stops or crashes, and if you want, who joins and leaves
++ Share your mod list as text, or paste someone else's and see what changes before you use it
++ Full log that follows the server live, with search and an errors-only switch
++ Start Commander together with the computer
+= Script errors from a run that closed normally are no longer called a crash
+- The "last 200 lines" box, replaced by the full log
+```
+
 ## 0.2.0
 
 ```diff

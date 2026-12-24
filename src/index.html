@@ -58,7 +58,7 @@ button.danger { color: var(--bad); }
 button.small { padding: 5px 11px; font: 12px var(--mono); letter-spacing: 0; }
 button.up { color: var(--mint); border-color: #8fd9c455; }
 :focus-visible { outline: 1px solid var(--mint); outline-offset: 3px; }
-input[type=search], input[type=text], select { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 8px 13px; font-size: 13px; min-width: 0; }
+input[type=search], input[type=text], select, textarea { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 8px 13px; font-size: 13px; min-width: 0; }
 input::placeholder { color: var(--dim); }
 select option { background: var(--panel); }
 
@@ -88,6 +88,10 @@ summary { cursor: pointer; margin-top: 14px; font-size: 13px; color: var(--dim);
 #crash pre { max-height: 130px; }
 #toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); max-width: 90vw; z-index: 2; background: var(--raise); border-color: var(--line2); padding: 14px 20px; }
 dialog { width: min(720px, calc(100vw - 32px)); max-height: 80vh; color: inherit; overflow: auto; }
+#logBox { width: min(1200px, calc(100vw - 32px)); }
+#logBox pre { max-height: none; height: 58vh; }
+textarea { width: 100%; height: 170px; resize: vertical; color: inherit; font: 12px/1.6 var(--mono); }
+form label.check { display: flex; gap: 12px; align-items: center; cursor: pointer; }
 dialog::backdrop { background: #000a; }
 dialog li.row { padding: 12px 4px; }
 form { margin-top: 18px; display: grid; gap: 14px; border-top: 1px solid var(--line); padding-top: 18px; }
@@ -119,6 +123,7 @@ a { color: var(--sky); }
       <button class="up" id="lanOpen" hidden>LAN game</button>
       <button id="serversOpen">Servers</button>
       <button id="admin">Admin</button>
+      <button class="server-only" id="autoOpen">Automation</button>
       <button class="main server-only" id="start" hidden>Start</button>
       <button class="server-only" id="restart" hidden>Restart</button>
       <button class="danger server-only" id="stop" hidden>Stop</button>
@@ -127,7 +132,7 @@ a { color: var(--sky); }
   </header>
 
   <section class="panel" id="crash" hidden>
-    <h2 class="bad">The last run crashed</h2><pre id="crashText"></pre>
+    <h2 class="bad"></h2><pre id="crashText"></pre>
   </section>
 
   <div class="cols">
@@ -136,6 +141,7 @@ a { color: var(--sky); }
         <h2 class="grow">Mods</h2>
         <input type="search" id="filter" placeholder="Find a mod" aria-label="Find a mod">
         <button id="addMods">Add mods</button>
+        <button id="shareMods">Share list</button>
         <button id="check">Check for updates</button>
         <button class="up" id="updateAll" hidden></button>
       </div>
@@ -151,12 +157,12 @@ a { color: var(--sky); }
         <div class="row">
           <h2 class="grow">Problems</h2>
           <select id="run" aria-label="Server run"></select>
+          <button id="logOpen" hidden>Full log</button>
         </div>
         <div class="scroll">
           <p class="dim" id="errSummary" style="margin-top:8px"></p>
           <ul id="newErrors"></ul>
           <details id="usualBox"><summary id="usualTitle"></summary><ul id="usualErrors"></ul></details>
-          <details id="tailBox"><summary>Full log (last 200 lines)</summary><pre id="tail"></pre></details>
         </div>
       </section>
       <section class="panel server-only">
@@ -220,6 +226,38 @@ a { color: var(--sky); }
     <ul id="bans"></ul>
   </div>
 </dialog>
+<dialog class="panel" id="shareBox" aria-labelledby="shareTitle">
+  <div class="row"><h2 class="grow" id="shareTitle">Share the mod list</h2><button id="shareClose">Close</button></div>
+  <div class="row" style="margin-top:18px"><p class="grow dim">Copy the mods that are on, with their versions, and send them to a friend. The list has no passwords or other settings.</p><button id="shareCopy">Copy my list</button></div>
+  <form id="shareForm">
+    <label>Use someone else's list<textarea id="shareText" spellcheck="false" placeholder="Paste a mod list or a whole server config here"></textarea></label>
+    <p class="dim" id="shareNote" role="status">Your list is replaced. Mods that aren't in the new one are turned off, and you can undo it.</p>
+    <div class="row"><button id="shareCheck">Show what changes</button><button type="button" class="main" id="shareUse" hidden>Use this list</button></div>
+  </form>
+</dialog>
+<dialog class="panel" id="autoBox" aria-labelledby="autoTitle">
+  <div class="row"><h2 class="grow" id="autoTitle">Automation</h2><button id="autoClose">Close</button></div>
+  <p class="dim" style="margin-top:12px">Works while Commander is running. This page can be closed.</p>
+  <form id="autoForm">
+    <label class="check"><input type="checkbox" class="switch" role="switch" name="crash">Start the server again after a crash</label>
+    <p class="dim">After 3 crashes in 10 minutes it stays off. Stop the server here in Commander: if it's killed in another way, that counts as a crash.</p>
+    <label>Restart every day at<input type="text" name="times" placeholder="06:00, 18:00"><span class="dim">This computer's time. Leave it empty for no planned restarts.</span></label>
+    <label class="check"><input type="checkbox" class="switch" role="switch" name="whenEmpty">Wait until nobody is playing</label>
+    <label>Discord webhook link<input type="text" name="webhook" autocomplete="off"><span class="dim">Posts when the server starts, stops or crashes, with the last entry of the crash log. In Discord: channel settings, Integrations, Webhooks, New Webhook, Copy Webhook URL.</span></label>
+    <div class="row" id="hookSaved"><span class="grow dim">A link is saved.</span><button type="button" class="small danger" id="hookRemove">Remove it</button></div>
+    <label class="check"><input type="checkbox" class="switch" role="switch" name="names">Also post the names of players who join or leave</label>
+    <label class="check"><input type="checkbox" class="switch" role="switch" name="startup">Start Commander with this computer (for all servers)</label>
+    <div class="row"><button class="main" id="autoSave">Save</button></div>
+  </form>
+</dialog>
+<dialog class="panel" id="logBox" aria-labelledby="logTitle">
+  <div class="row"><h2 class="grow" id="logTitle">Full log</h2>
+    <input type="search" id="logFind" placeholder="Find in the log" aria-label="Find in the log">
+    <label class="row dim" style="cursor:pointer"><input type="checkbox" class="switch" role="switch" id="logErrors">Only errors</label>
+    <button id="logClose">Close</button></div>
+  <pre id="logText" tabindex="0" aria-label="Log lines"></pre>
+  <p class="dim" id="logNote" style="margin-top:10px"></p>
+</dialog>
 <div id="toast" class="panel" role="alert" hidden></div>
 <script>
 const $ = id => document.getElementById(id);
@@ -250,7 +288,7 @@ function drawState() {
   $("gPlayers").textContent = on ? state.players.length + (state.maxPlayers ? `/${state.maxPlayers}` : "") : "--";
   $("gUp").textContent = on ? (h ? `${h}h ${min}m` : `${min}m`) : "--";
   $("gMem").textContent = on && state.memoryMb ? `${(state.memoryMb / 1024).toFixed(1)} GB` : "--";
-  const sub = [busy, on && state.needsRestart && !busy && "Restart to use the saved config", on && state.players.join(", "),
+  const sub = [busy, !busy && state.note, on && state.needsRestart && !busy && "Restart to use the saved config", on && state.players.join(", "),
     (state.scenario || "").split("/").pop().replace(".conf", ""), state.port && `port ${state.port}`, server === "lan" && !on && "The game stopped hosting"].filter(Boolean).join(" · ");
   if ($("status").textContent !== sub) $("status").textContent = sub;
   $("start").hidden = on; $("stop").hidden = $("restart").hidden = !on;
@@ -308,7 +346,7 @@ async function loadServers() {
 }
 $("lanOpen").onclick = () => openServer("lan");
 $("lanBox").ontoggle = () => api("lan").then(r => $("lanOptions").value = r.options, e => toast(e.message));
-$("lanCopy").onclick = () => navigator.clipboard.writeText($("lanOptions").value).then(() => toast("Copied."), () => { $("lanOptions").select(); toast("Press Ctrl+C to copy."); });
+$("lanCopy").onclick = () => copy($("lanOptions").value, $("lanOptions"));
 $("serversOpen").onclick = () => { $("serverForm").hidden = !!servers.length; $("serversBox").showModal(); loadServers().catch(e => toast(e.message)); };
 $("serversClose").onclick = () => $("serversBox").close();
 $("serverAdd").onclick = () => editServer();
@@ -495,6 +533,62 @@ function describe(c) {
   const parts = [some(c.on, "turns on"), some(c.off, "turns off"), c.versions && `changes ${plural(c.versions, "mod version")}`, c.settings && "changes server settings"].filter(Boolean);
   return parts.length ? "Restoring " + parts.join(", ") : "Same as the current config";
 }
+// ---- share mods ----
+let shareReady = "";
+function copy(text, select) {
+  return navigator.clipboard.writeText(text).then(() => toast("Copied."), () => { select?.select(); toast(select ? "Press Ctrl+C to copy." : "Your browser didn't allow copying."); });
+}
+$("shareMods").onclick = () => { $("shareBox").showModal(); };
+$("shareClose").onclick = () => $("shareBox").close();
+$("shareCopy").onclick = () => copy(JSON.stringify(mods.filter(m => m.on).map(({ modId, name, version }) => ({ modId, name, version: version || undefined })), null, 2));
+$("shareText").oninput = () => $("shareUse").hidden = true;
+$("shareForm").onsubmit = async e => {
+  e.preventDefault();
+  if (edits.size) return toast("Save or discard your mod changes first.");
+  $("shareCheck").disabled = true;
+  try {
+    const text = $("shareText").value, r = await api("mods/import", { rev, text });
+    if (text !== $("shareText").value) return; // changed while we asked
+    const c = r.changes, names = (list, word) => list.length && `${word} (${list.length}): ${list.join(", ")}`;
+    $("shareNote").textContent = r.same ? "That is the list you already have."
+      : [names(c.on, "Turns on"), names(c.off, "Turns off"), c.versions && `Changes ${plural(c.versions, "mod version")}`].filter(Boolean).join(". ") || "Only changes the order of your mods or details like their names";
+    shareReady = text; $("shareUse").hidden = r.same;
+  } catch (err) { $("shareNote").textContent = err.message; $("shareUse").hidden = true; }
+  finally { $("shareCheck").disabled = false; }
+};
+$("shareUse").onclick = async () => {
+  $("shareUse").disabled = true;
+  try {
+    await api("mods/import", { rev, text: shareReady, apply: true });
+    $("shareUse").hidden = true; $("shareText").value = ""; $("shareBox").close();
+    toast(state.running ? "Saved. Restart the server to use it." : "Saved."); await loadConfig(); poll();
+  } catch (e) { toast(e.message); }
+  $("shareUse").disabled = false;
+};
+
+// ---- automation ----
+let dropHook = false;
+async function loadAuto() {
+  const a = await api("auto"), f = $("autoForm").elements;
+  for (const k of ["crash", "whenEmpty", "names", "startup"]) f[k].checked = a[k];
+  f.times.value = a.times.join(", "); f.webhook.value = ""; dropHook = false;
+  f.webhook.placeholder = a.webhook ? "Paste another link to replace the saved one" : "https://discord.com/api/webhooks/…";
+  $("hookSaved").hidden = !a.webhook;
+}
+$("autoOpen").onclick = () => loadAuto().then(() => $("autoBox").showModal(), e => toast(e.message));
+$("autoClose").onclick = () => $("autoBox").close();
+$("hookRemove").onclick = () => { dropHook = true; $("hookSaved").hidden = true; toast("Press Save to remove the link."); };
+$("autoForm").onsubmit = async e => {
+  e.preventDefault();
+  const f = e.target.elements, on = Object.fromEntries(["crash", "whenEmpty", "names", "startup"].map(k => [k, f[k].checked]));
+  $("autoSave").disabled = true;
+  try {
+    await api("auto", { ...on, times: f.times.value.split(/[\s,;]+/).filter(Boolean), webhook: f.webhook.value.trim() || (dropHook ? "" : null) });
+    $("autoBox").close(); toast("Saved.");
+  } catch (err) { toast(err.message); }
+  $("autoSave").disabled = false;
+};
+
 const same = c => !c || !(c.on.length || c.off.length || c.versions || c.settings);
 async function restore(name) {
   if (edits.size && !confirm("Your unsaved mod changes will be lost. Continue?")) return;
@@ -526,8 +620,8 @@ async function loadLog() {
   const key = JSON.stringify(log) + state.running;
   if (key === lastLog) return;
   lastLog = key;
-  if (!log.run) { $("errSummary").textContent = "No logs yet. Start the server once."; $("usualBox").hidden = $("tailBox").hidden = true; return; }
-  $("usualBox").hidden = $("tailBox").hidden = false;
+  if (!log.run) { $("errSummary").textContent = "No logs yet. Start the server once."; $("usualBox").hidden = $("logOpen").hidden = true; return; }
+  $("usualBox").hidden = $("logOpen").hidden = false;
   $("run").replaceChildren(...log.runs.map((r, i) => el("option", { value: r, textContent: i ? runName(r) : `Latest: ${runName(r)}`, selected: r === log.run })));
   const item = e => el("li", { className: "err", textContent: (e.count > 1 ? `${e.count}× ` : "") + e.text });
   const fresh = log.errors.filter(e => e.new), usual = log.errors.filter(e => !e.new);
@@ -537,13 +631,40 @@ async function loadLog() {
     : fresh.length ? `${plural(fresh.length, "error")} not seen in the ${plural(log.compared, "run")} before this one`
     : "Nothing new compared with earlier runs.";
   $("usualTitle").textContent = `${plural(usual.length, "usual error")}, also in earlier runs`;
-  const pre = $("tail"), atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
-  pre.textContent = log.tail; if (atEnd) pre.scrollTop = pre.scrollHeight;
   $("crash").hidden = !log.crash || (newest && state.running);
-  $("crash").querySelector("h2").textContent = newest ? "The last run crashed" : "This run crashed";
+  $("crash").querySelector("h2").textContent = log.crashed ? (newest ? "The last run crashed" : "This run crashed") : `Script errors in ${newest ? "the last" : "this"} run, which closed normally`;
   $("crashText").textContent = log.crash;
 }
 $("run").onchange = () => loadLog().catch(e => toast(e.message));
+
+// ---- full log ----
+let view = { run: "", next: 0, lines: [] }, logTimer;
+function drawLog() {
+  const q = $("logFind").value.toLowerCase(), errors = $("logErrors").checked, pre = $("logText");
+  const hits = view.lines.filter(l => (!errors || /^\S+\s+\S+\s+\([EF]\):/.test(l)) && l.toLowerCase().includes(q));
+  const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
+  const text = hits.slice(-3000).join("\n");
+  if (pre.textContent !== text) { pre.textContent = text; if (atEnd) pre.scrollTop = pre.scrollHeight; }
+  $("logNote").textContent = `${plural(hits.length, "line")}${hits.length > 3000 ? ", showing the last 3000" : ""}. New lines appear by themselves; scroll up to stop following.`;
+}
+async function follow() {
+  clearTimeout(logTimer);
+  if (!$("logBox").open) return;
+  let more = false;
+  try {
+    const run = $("run").value;
+    if (run !== view.run) { view = { run, next: 0, lines: [] }; $("logTitle").textContent = `Full log, ${runName(run)}`; }
+    const mine = view, r = await api(`lines?run=${encodeURIComponent(run)}&from=${view.next}`);
+    if (mine === view && r.next > view.next) {
+      view.next = r.next; view.lines.push(...r.text.replace(/\r?\n$/, "").split(/\r?\n/)); more = r.more;
+      drawLog();
+    }
+  } catch (e) { $("logNote").textContent = e.message; }
+  clearTimeout(logTimer); logTimer = setTimeout(follow, more ? 0 : 1500);
+}
+$("logFind").oninput = $("logErrors").onchange = drawLog;
+$("logOpen").onclick = () => { $("logBox").showModal(); $("logText").scrollTop = $("logText").scrollHeight; follow(); };
+$("logClose").onclick = () => $("logBox").close();
 
 addEventListener("beforeunload", e => edits.size && e.preventDefault());
 $("quit").onclick = async () => {

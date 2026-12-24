@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -40,9 +40,16 @@ const GITHUB: &str = match TEST_GITHUB {
     Some(url) => url,
     None => "https://github.com",
 };
+const DISCORD: &str = match TEST_GITHUB {
+    Some(url) => url,
+    None => "https://discord.com",
+};
 const WORKSHOP: &str = "https://reforger.armaplatform.com/workshop";
 const PAGE: &str = include_str!("index.html");
 const SERVER: &str = "ArmaReforgerServer";
+/// A server that crashes this often within CRASH_WINDOW is not started again.
+const MAX_CRASHES: usize = 3;
+const CRASH_WINDOW: Duration = Duration::from_secs(600);
 
 type Res<T> = Result<T, (u16, String)>;
 
@@ -67,6 +74,28 @@ struct Panel {
     /// Held while the config is written or the server is started or restarted.
     lock: Mutex<()>,
     rcon: Mutex<Option<Rcon>>,
+    /// What Commander does by itself; see `automation`.
+    auto: Mutex<Value>,
+    life: Mutex<Life>,
+}
+
+/// What `watch` remembers about a server between two looks.
+#[derive(Default)]
+struct Life {
+    /// Process id and start time of the run we know about.
+    run: Option<(u32, f64)>,
+    /// Started since the last look.
+    fresh: bool,
+    /// Someone stopped it here, so its end is not a crash.
+    asked: bool,
+    /// A planned restart is waiting.
+    due: bool,
+    /// Whether we looked before, and at which minute of the day.
+    minute: Option<i32>,
+    crashes: Vec<Instant>,
+    players: Vec<String>,
+    /// Shown on the page.
+    note: String,
 }
 
 /// A logged-in remote admin session (BattlEye RCON protocol over UDP).
@@ -208,6 +237,118 @@ fn stamp(unix: u64) -> String {
     format!("{year:04}{month:02}{day:02}-{:02}{:02}{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
+/// Minutes since midnight on this computer's clock.
+#[cfg(unix)]
+fn minute_of_day() -> i32 {
+    // Starts with the seconds, minutes and hours, and has room for every system's extra fields.
+    #[repr(C, align(8))]
+    struct Tm([i32; 32]);
+    unsafe extern "C" {
+        fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
+    }
+    let mut tm = Tm([0; 32]);
+    // SAFETY: both pointers are valid for the call, and Tm is larger than the system's struct tm.
+    unsafe { localtime_r(&(epoch(SystemTime::now()) as i64), &mut tm) };
+    tm.0[2] * 60 + tm.0[1]
+}
+#[cfg(windows)]
+fn minute_of_day() -> i32 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocalTime(out: *mut [u16; 8]);
+    }
+    let mut t = [0u16; 8]; // year, month, weekday, day, hour, minute, second, millisecond
+    // SAFETY: the pointer is valid, and SYSTEMTIME is exactly these 8 numbers.
+    unsafe { GetLocalTime(&mut t) };
+    i32::from(t[4]) * 60 + i32::from(t[5])
+}
+
+/// "6:05" as minutes since midnight.
+fn parse_time(text: &str) -> Option<i32> {
+    let (h, m) = text.split_once(':')?;
+    let (h, m) = (h.parse::<u8>().ok()?, m.parse::<u8>().ok().filter(|_| m.len() == 2)?);
+    (h < 24 && m < 60).then_some(i32::from(h) * 60 + i32::from(m))
+}
+
+/// Whether one of the times came up after the minute `last`, up to `now`.
+/// Longer gaps mean the computer slept or its clock was changed; the restart is skipped then.
+fn is_due(times: &Value, last: i32, now: i32) -> bool {
+    let gap = (now - last).rem_euclid(1440);
+    let mut times = times.as_array().map_or(&[][..], |a| a).iter().filter_map(|t| parse_time(t.as_str()?));
+    gap <= 10 && times.any(|t| (now - t).rem_euclid(1440) < gap)
+}
+
+/// Check what a server should do by itself. Anything missing is off.
+fn automation(v: &Value) -> Res<Value> {
+    let mut times = vec![];
+    for t in v["times"].as_array().map_or(&[][..], |a| a) {
+        let Some(m) = t.as_str().and_then(parse_time) else { return bad(format!("{t} is not a time. Write it like 06:00.")) };
+        times.push(format!("{:02}:{:02}", m / 60, m % 60));
+    }
+    times.sort();
+    times.dedup();
+    let webhook = v["webhook"].as_str().unwrap_or("").trim();
+    if !webhook.is_empty() && webhook_path(webhook).is_none() {
+        return bad("That is not a Discord webhook link. It starts with https://discord.com/api/webhooks/");
+    }
+    let on = |key: &str| v[key].as_bool().unwrap_or(false);
+    Ok(json!({"crash": on("crash"), "times": times, "whenEmpty": on("whenEmpty"), "names": on("names"), "webhook": webhook}))
+}
+
+/// The part of a Discord webhook link after the website. Discord's test versions give links with their own names.
+fn webhook_path(link: &str) -> Option<&str> {
+    let hosts = ["https://discord.com", "https://ptb.discord.com", "https://canary.discord.com", "https://discordapp.com", DISCORD];
+    let path = hosts.iter().find_map(|h| link.strip_prefix(h)).filter(|p| p.starts_with("/api/webhooks/"))?;
+    path.chars().all(|c| c.is_ascii_alphanumeric() || "/-_".contains(c)).then_some(path)
+}
+
+/// Post to a Discord channel. The link is a secret, so curl reads it from its input: other users can see a program's options.
+fn post(webhook: &str, text: &str) -> bool {
+    let Some(path) = webhook_path(webhook) else { return false };
+    let text: String = text.chars().take(1900).collect(); // Discord's limit is 2000
+    let body = json!({"content": text, "allowed_mentions": {"parse": []}}).to_string();
+    let body = body.replace('\\', "\\\\").replace('"', "\\\"");
+    let input = format!("url = \"{DISCORD}{path}\"\nheader = \"Content-Type: application/json\"\ndata-raw = \"{body}\"\n");
+    let mut c = tool("curl");
+    c.args(["-gsf", "--max-time", "15", "-K", "-"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    let Ok(mut child) = c.spawn() else { return false };
+    let sent = child.stdin.take().is_some_and(|mut i| i.write_all(input.as_bytes()).is_ok());
+    child.wait().is_ok_and(|s| s.success()) && sent
+}
+
+/// Text from a config or log, so that Discord shows it as it is.
+fn plain(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).flat_map(|c| "\\*_~`|[]()<>#".contains(c).then_some('\\').into_iter().chain([c])).collect()
+}
+
+/// The mods in a shared list: a list of mods, or a whole server config.
+fn shared_mods(text: &str) -> Res<Vec<Value>> {
+    let text = text.trim().trim_start_matches('\u{feff}').trim_end_matches(',');
+    let found = [text.to_string(), format!("{{{text}}}"), format!("[{text}]")].iter().find_map(|t| serde_json::from_str::<Value>(t).ok());
+    let Some(v) = found else { return bad("That is not a mod list. Copy all of it, from the first bracket to the last.") };
+    let list = [&v["game"]["mods"], &v["mods"], &v].into_iter().find_map(Value::as_array).map_or(&[][..], |a| a);
+    let mut out: Vec<Value> = vec![];
+    for m in list {
+        let id = mod_id(m).to_ascii_uppercase();
+        let version = m["version"].as_str().unwrap_or("");
+        let name: String = m["name"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(200).collect();
+        if !valid_id(&id) || !valid_version(version) {
+            return bad(format!("One mod in the list has a bad ID or version: {}", if name.is_empty() { &id } else { &name }));
+        }
+        if out.iter().any(|o| mod_id(o) == id) {
+            continue;
+        }
+        let mut entry = json!({"modId": id});
+        for (key, value) in [("name", name.as_str()), ("version", version)] {
+            if !value.is_empty() {
+                entry[key] = json!(value);
+            }
+        }
+        out.push(entry);
+    }
+    if out.is_empty() { bad("There are no mods in that text.") } else { Ok(out) }
+}
+
 // ---------- config ----------
 
 fn mods(config: &Value) -> &[Value] {
@@ -321,12 +462,14 @@ impl Panel {
         if args.split_whitespace().any(|a| ["-config", "-profile"].contains(&a)) {
             return bad("Set the config and profile in their own fields, not in the start options.");
         }
-        Ok(Panel { dir, config, profile, args, lan: None, lock: Mutex::new(()), rcon: Mutex::new(None) })
+        let auto = Mutex::new(automation(&v["auto"])?);
+        Ok(Panel { dir, config, profile, args, lan: None, lock: Mutex::new(()), rcon: Mutex::new(None), auto, life: Mutex::default() })
     }
 
     fn lan(profile: PathBuf, password: String) -> Panel {
         let (dir, config, args) = Default::default();
-        Panel { dir, config, profile, args, lan: Some(password), lock: Mutex::new(()), rcon: Mutex::new(None) }
+        let (lock, rcon, auto, life) = Default::default();
+        Panel { dir, config, profile, args, lan: Some(password), lock, rcon, auto, life }
     }
 
     fn check_files(&self) -> Res<()> {
@@ -497,6 +640,37 @@ impl Panel {
         Ok(json!({"ok": true}))
     }
 
+    /// Use a shared mod list instead of the current one. Only says what would change, unless `apply` is set.
+    fn import_mods(&self, body: &Value) -> Res<Value> {
+        let shared = shared_mods(body["text"].as_str().unwrap_or(""))?;
+        let _guard = self.lock.lock().unwrap();
+        let old = self.check_rev(body)?;
+        if !old["game"].is_object() {
+            return bad("The server config has no \"game\" part.");
+        }
+        let off = self.off_mods()?;
+        // Mods we already have keep their own settings and only take the version.
+        let list: Vec<_> = shared
+            .into_iter()
+            .map(|m| {
+                let mut known = mods(&old).iter().chain(off.iter().map(|o| &o["mod"]));
+                let Some(mut mine) = known.find(|k| mod_id(k).eq_ignore_ascii_case(mod_id(&m))).cloned() else { return m };
+                match (m.get("version"), mine.as_object_mut()) {
+                    (Some(v), Some(mine)) => drop(mine.insert("version".into(), v.clone())),
+                    (None, Some(mine)) => drop(mine.shift_remove("version")),
+                    _ => {}
+                }
+                mine
+            })
+            .collect();
+        let mut new = old.clone();
+        new["game"]["mods"] = json!(list);
+        if body["apply"] == true {
+            self.save_config(&old, &new)?;
+        }
+        Ok(json!({"changes": diff(&old, &new), "same": old == new}))
+    }
+
     /// Add a Workshop mod and the mods it needs, all at once.
     fn add_mod(&self, body: &Value) -> Res<Value> {
         let Some(id) = body["id"].as_str().filter(|id| valid_id(id)) else { return bad("Bad mod ID.") };
@@ -646,6 +820,7 @@ impl Panel {
 
     fn start(&self) -> Res<Value> {
         let _guard = self.lock.lock().unwrap();
+        self.life.lock().unwrap().crashes.clear();
         self.spawn()
     }
 
@@ -669,6 +844,9 @@ impl Panel {
             .stderr(Stdio::null())
             .spawn()
             .map_err(fail("Can't start the server"))?;
+        let mut life = self.life.lock().unwrap();
+        (life.run, life.fresh, life.asked, life.due) = (Some((child.id(), epoch(SystemTime::now()).floor())), true, false, false);
+        life.note.clear();
         thread::spawn(move || child.wait());
         Ok(json!({"ok": true}))
     }
@@ -676,14 +854,22 @@ impl Panel {
     fn stop(&self, force: bool) -> Res<Value> {
         let all = processes();
         let Some(p) = self.find_in(&all) else { return Err((409, "The server is not running.".into())) };
+        self.life.lock().unwrap().asked = true;
         match if force { p.kill() } else { ask_to_stop(p) } {
             true => Ok(json!({"ok": true})),
-            false => Err((500, "Couldn't stop the server. It may belong to another user.".into())),
+            false => {
+                self.life.lock().unwrap().asked = false;
+                Err((500, "Couldn't stop the server. It may belong to another user.".into()))
+            }
         }
     }
 
     fn restart(&self) -> Res<Value> {
         let _guard = self.lock.lock().unwrap();
+        self.stop_and_start()
+    }
+
+    fn stop_and_start(&self) -> Res<Value> {
         self.stop(false)?;
         let begin = Instant::now();
         while self.find().is_some() {
@@ -693,6 +879,110 @@ impl Panel {
             thread::sleep(Duration::from_millis(250));
         }
         self.spawn()
+    }
+
+    /// The log of a run that began at `started`. The newest log can still be the previous run's.
+    fn log_since(&self, started: f64) -> Option<PathBuf> {
+        self.runs().first().map(|r| self.log_path(r)).filter(|l| mtime(l) >= started)
+    }
+
+    fn players_since(&self, started: f64) -> Vec<String> {
+        self.log_since(started).map(|l| players(&read_lossy(&l))).unwrap_or_default()
+    }
+
+    /// Notice starts, stops and crashes, then do what this server's automation says. Called every few seconds.
+    fn watch(&self, now: i32) {
+        let auto = self.auto.lock().unwrap().clone();
+        let (webhook, times) = (auto["webhook"].as_str().unwrap_or(""), &auto["times"]);
+        let names = auto["names"] == true && !webhook.is_empty();
+        if auto["crash"] != true && webhook.is_empty() && times.as_array().is_none_or(|t| t.is_empty()) {
+            return;
+        }
+        // Busy means the config is being saved, or the server is being started or restarted.
+        let Ok(guard) = self.lock.try_lock() else { return };
+        let mut news: Vec<String> = vec![];
+        let found = self.find();
+        let mut life = self.life.lock().unwrap();
+        let last = life.minute.replace(now);
+        let first = last.is_none();
+        life.due |= last.is_some_and(|last| is_due(times, last, now));
+        match (found, life.run) {
+            (Some(p), known) => {
+                if known.is_none_or(|k| k.0 != p.pid) {
+                    let crashes = std::mem::take(&mut life.crashes);
+                    *life = Life { run: Some((p.pid, p.started)), fresh: !first, minute: Some(now), crashes, ..Life::default() };
+                    if names && first {
+                        life.players = self.players_since(p.started);
+                    }
+                }
+                if std::mem::take(&mut life.fresh) {
+                    life.players.clear();
+                    news.push("started.".into());
+                }
+                // shortcut: reads the whole log each time, read only the new part if one session's log passes ~50 MB
+                let online = if names || life.due { self.players_since(p.started) } else { vec![] };
+                if names {
+                    let missing = |a: &[String], b: &[String]| a.iter().filter(|n| !b.contains(n)).map(|n| plain(n)).collect::<Vec<_>>().join(", ");
+                    let (came, left) = (missing(&online, &life.players), missing(&life.players, &online));
+                    let parts = [("joined", came), ("left", left)].into_iter().filter(|p| !p.1.is_empty());
+                    news.extend(parts.map(|(what, who)| format!("{what}: {who}. {} online.", online.len())));
+                    life.players = online.clone();
+                }
+                if life.due && (auto["whenEmpty"] != true || online.is_empty()) {
+                    life.due = false;
+                    drop(life);
+                    let result = self.stop_and_start();
+                    self.life.lock().unwrap().fresh = false;
+                    news.push(match result {
+                        Ok(_) => "restarted as planned.".into(),
+                        Err((_, e)) => format!("could not do its planned restart: {}", plain(&e)),
+                    });
+                    life = self.life.lock().unwrap();
+                }
+            }
+            (None, None) => life.due = false,
+            (None, Some((pid, started))) => {
+                if processes().process(sysinfo::Pid::from_u32(pid)).is_some() {
+                    return; // still closing, or its config file can't be found right now
+                }
+                (life.run, life.due, life.fresh) = (None, false, false);
+                let log = self.log_since(started);
+                if std::mem::take(&mut life.asked) || log.as_ref().is_some_and(|l| ended_well(&read_lossy(l))) {
+                    news.push("stopped.".into());
+                } else {
+                    life.crashes.retain(|c| c.elapsed() < CRASH_WINDOW);
+                    life.crashes.push(Instant::now());
+                    let often = life.crashes.len() >= MAX_CRASHES;
+                    drop(life);
+                    let mut text = "crashed.".to_string();
+                    if auto["crash"] == true {
+                        let result = if often { bad(format!("Crashed {MAX_CRASHES} times in 10 minutes, so it stays off.")) } else { self.spawn() };
+                        let mut life = self.life.lock().unwrap();
+                        life.fresh = false;
+                        match result {
+                            Ok(_) => text += " Starting it again.",
+                            Err((_, e)) => {
+                                text += &format!(" {}", plain(&e));
+                                life.note = e;
+                            }
+                        }
+                    }
+                    let why = log.map(|l| last_crash(&read_lossy(&l.with_file_name("crash.log")))).unwrap_or_default();
+                    if !why.is_empty() {
+                        text += &format!("\nLast entry in its crash log:\n```\n{why}\n```");
+                    }
+                    news.push(text);
+                    life = self.life.lock().unwrap();
+                }
+            }
+        }
+        drop(life);
+        drop(guard);
+        if !webhook.is_empty() && !news.is_empty() {
+            let name = self.read_config().map_or(Value::Null, |c| c.0["game"]["name"].clone());
+            let name = plain(name.as_str().unwrap_or("Arma server"));
+            post(webhook, &news.iter().map(|n| format!("**{name}** {n}")).collect::<Vec<_>>().join("\n"));
+        }
     }
 
     fn lan_state(&self) -> Value {
@@ -717,14 +1007,13 @@ impl Panel {
         let mut out = json!({
             "name": game["name"], "scenario": game["scenarioId"], "maxPlayers": game["maxPlayers"],
             "port": config["bindPort"].as_u64().unwrap_or(2001), "running": false, "admin": config["rcon"]["password"].is_string(),
+            "note": self.life.lock().unwrap().note,
         });
         if let Some(p) = self.find() {
-            // Skip the previous run's log while the new one doesn't exist yet.
-            let log = self.runs().first().map(|r| self.log_path(r)).filter(|l| mtime(l) >= p.started);
             out["running"] = json!(true);
             out["uptime"] = json!((epoch(SystemTime::now()) - p.started).max(0.0));
             out["memoryMb"] = json!(p.memory >> 20);
-            out["players"] = json!(log.map(|l| players(&read_lossy(&l))).unwrap_or_default());
+            out["players"] = json!(self.players_since(p.started));
             out["needsRestart"] = json!(mtime(&self.config) > p.started + 1.0);
         }
         Ok(out)
@@ -835,16 +1124,37 @@ impl Panel {
             .into_iter()
             .map(|(text, count)| json!({"new": !usual.contains(&text), "text": text, "count": count}))
             .collect();
-        let lines: Vec<_> = text.lines().collect();
-        let mut tail = lines[lines.len().saturating_sub(200)..].join("\n");
-        if let Some(password) = &self.lan {
-            tail = tail.replace(password, "***"); // the game logs its start options
-        }
         Ok(json!({
             "runs": runs, "run": run, "compared": older.len(), "errors": list,
             "crash": crash_cause(&read_lossy(&self.log_path(run).with_file_name("crash.log"))),
-            "tail": tail,
+            "crashed": !ended_well(&text),
         }))
+    }
+
+    /// The full log lines of a run from byte `from` on, at most about 1 MB at a time.
+    fn lines(&self, run: &str, from: &str) -> Res<Value> {
+        if !self.runs().iter().any(|r| r == run) {
+            return bad("No such log.");
+        }
+        let from: u64 = from.parse().unwrap_or(0);
+        let mut new = vec![];
+        let read = |out: &mut Vec<u8>| {
+            let mut f = fs::File::open(self.log_path(run))?;
+            f.seek(SeekFrom::Start(from))?;
+            f.take(1 << 20).read_to_end(out)
+        };
+        read(&mut new).map_err(fail("Can't read the log"))?;
+        // Leave a half-written line for the next time, unless it fills everything.
+        let end = match new.iter().rposition(|b| *b == b'\n') {
+            Some(i) => i + 1,
+            None if new.len() == 1 << 20 => new.len(),
+            None => 0,
+        };
+        let mut text = String::from_utf8_lossy(&new[..end]).into_owned();
+        if let Some(password) = &self.lan {
+            text = text.replace(password, "***"); // the game logs its start options
+        }
+        Ok(json!({"text": text, "next": from + end as u64, "more": new.len() == 1 << 20}))
     }
 }
 
@@ -1044,6 +1354,18 @@ fn crash_cause(log: &str) -> String {
         .join("\n")
 }
 
+/// The newest entry of crash.log, short enough for a chat message, without this user's folder name.
+/// Most entries are script errors that the server survives, so an entry alone doesn't mean that it crashed.
+fn last_crash(log: &str) -> String {
+    let entry = crash_cause(log.rsplit("\n----").next().unwrap_or(""));
+    entry.replace(&*home().to_string_lossy(), "~").replace("```", "").chars().take(700).collect()
+}
+
+/// Whether a server's log ends like one that was closed normally. One that can't start closes too, but never gets this far.
+fn ended_well(log: &str) -> bool {
+    log.lines().rev().take(30).any(|l| l.contains("RPL ") && l.contains(": Replication finished."))
+}
+
 /// The part of a game log since hosting began, if the game is still hosting at the end of it.
 fn hosting(log: &str) -> Option<&str> {
     let (mut found, mut at) = (None, 0);
@@ -1133,7 +1455,12 @@ impl App {
 
     fn save(&self, list: &[Arc<Panel>]) -> Res<()> {
         let dir = self.file.with_file_name("");
-        let text = to_text(&list.iter().map(|p| p.entry()).collect());
+        let entry = |p: &Arc<Panel>| {
+            let mut entry = p.entry();
+            entry["auto"] = p.auto.lock().unwrap().clone();
+            entry
+        };
+        let text = to_text(&list.iter().map(entry).collect());
         fs::create_dir_all(dir).and_then(|_| write_atomic(&self.file, &text)).map_err(fail("Can't save the server list"))
     }
 
@@ -1199,7 +1526,10 @@ impl App {
             return bad("That server is already in the list.");
         }
         match old {
-            Some(i) => list[i] = Arc::new(new),
+            Some(i) => {
+                *new.auto.lock().unwrap() = list[i].auto.lock().unwrap().clone();
+                list[i] = Arc::new(new);
+            }
             None => list.push(Arc::new(new)),
         }
         self.save(&list)?;
@@ -1216,6 +1546,41 @@ impl App {
         Ok(json!({"ok": true}))
     }
 
+    /// What a server does by itself. The page only learns whether there is a Discord link, because the link is a secret.
+    fn automation(&self, panel: &Panel) -> Value {
+        let mut out = panel.auto.lock().unwrap().clone();
+        let webhook = out["webhook"].take();
+        out["webhook"] = json!(webhook != "");
+        out["startup"] = json!(startup_is_on());
+        out
+    }
+
+    /// A missing "webhook" keeps the saved link. A new link must work, which a first message shows.
+    fn set_automation(&self, panel: &Panel, body: &Value) -> Res<Value> {
+        self.list()?;
+        let old = panel.auto.lock().unwrap().clone();
+        let mut wanted = body.clone();
+        if wanted["webhook"].is_null() {
+            wanted["webhook"] = old["webhook"].clone();
+        }
+        let new = automation(&wanted)?;
+        let webhook = new["webhook"].as_str().unwrap_or("");
+        if !webhook.is_empty() && new["webhook"] != old["webhook"] && !post(webhook, "Commander will post here when the server starts, stops or crashes.") {
+            return Err((502, "Discord didn't accept that link, so nothing was saved. Check the link and your internet connection.".into()));
+        }
+        if let Some(on) = body["startup"].as_bool().filter(|on| *on != startup_is_on()) {
+            set_startup(on, self.port)?;
+        }
+        let servers = self.servers.lock().unwrap();
+        *panel.auto.lock().unwrap() = new;
+        if let Err(e) = self.save(&servers) {
+            *panel.auto.lock().unwrap() = old;
+            return Err(e);
+        }
+        *panel.life.lock().unwrap() = Life::default();
+        Ok(json!({"ok": true}))
+    }
+
     fn get(&self, id: &str) -> Res<Arc<Panel>> {
         self.servers.lock().unwrap().iter().find(|p| p.id() == id).cloned().ok_or((404, "That server is not in the list.".into()))
     }
@@ -1227,6 +1592,55 @@ impl App {
         (FIRST_RCON_PORT..FIRST_RCON_PORT + 1000)
             .find(|p| !used.contains(p) && UdpSocket::bind(("127.0.0.1", *p as u16)).is_ok())
             .unwrap_or(FIRST_RCON_PORT)
+    }
+}
+
+// ---------- start with the computer ----------
+
+#[cfg(not(windows))]
+fn startup_file() -> PathBuf {
+    env::var_os("XDG_CONFIG_HOME").map_or_else(|| home().join(".config"), PathBuf::from).join("autostart/commander.desktop")
+}
+
+#[cfg(not(windows))]
+fn startup_is_on() -> bool {
+    startup_file().exists()
+}
+
+#[cfg(windows)]
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+#[cfg(windows)]
+fn startup_is_on() -> bool {
+    tool("reg").args(["query", RUN_KEY, "/v", "Commander"]).output().is_ok_and(|o| o.status.success())
+}
+
+/// Start Commander in the background when this user logs in.
+fn set_startup(on: bool, port: u16) -> Res<()> {
+    let program = env::current_exe().map_err(fail("Can't find Commander's own file"))?;
+    let path = program.to_string_lossy();
+    if on && (!program.is_file() || path.contains(['"', '`', '$', '\n', '%']) || (cfg!(not(windows)) && path.contains('\\'))) {
+        return Err((500, "Commander can't start with the computer from the folder it is in. If you just reinstalled it, open it again first.".into()));
+    }
+    let command = format!("\"{path}\" --background --port {port}");
+    #[cfg(windows)]
+    {
+        let mut c = tool("reg");
+        match on {
+            true => c.args(["add", RUN_KEY, "/v", "Commander", "/t", "REG_SZ", "/f", "/d"]).arg(&command),
+            false => c.args(["delete", RUN_KEY, "/v", "Commander", "/f"]),
+        };
+        match c.output().is_ok_and(|o| o.status.success()) {
+            true => Ok(()),
+            false => Err((500, "Windows didn't let Commander change what starts with the computer.".into())),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let file = startup_file();
+        let text = format!("[Desktop Entry]\nType=Application\nName=Commander\nExec={command}\nTerminal=false\n");
+        let done = if on { fs::create_dir_all(file.with_file_name("")).and_then(|_| fs::write(&file, text)) } else { fs::remove_file(&file) };
+        done.map_err(fail("Can't change what starts with the computer"))
     }
 }
 
@@ -1412,6 +1826,8 @@ fn route(app: &Arc<App>, req: &mut Request) -> Res<Value> {
             "/api/mods" => panel()?.list_mods(),
             "/api/backups" => panel()?.list_backups(),
             "/api/log" => any()?.log(param("run")),
+            "/api/lines" => any()?.lines(param("run"), param("from")),
+            "/api/auto" => Ok(app.automation(&*panel()?)),
             _ => Err((404, "Not found".into())),
         };
     }
@@ -1422,7 +1838,9 @@ fn route(app: &Arc<App>, req: &mut Request) -> Res<Value> {
         "/api/servers" => app.put(&body),
         "/api/update" => app.install_update(),
         "/api/quit" => app.quit(),
+        "/api/auto" => app.set_automation(&*panel()?, &body),
         "/api/mods/add" => panel()?.add_mod(&body),
+        "/api/mods/import" => panel()?.import_mods(&body),
         "/api/servers/forget" => app.forget(&body),
         "/api/mods" => panel()?.change_mods(&body),
         "/api/updates" => panel()?.updates(),
@@ -1476,12 +1894,13 @@ fn main() {
     // Started again by an update: the page is already open, and the old process may still hold the port.
     let restarted = args.iter().any(|a| a == "--restarted");
     // On Windows people start it with a double-click, so it always opens the page.
-    let open = !restarted && (cfg!(windows) || args.iter().any(|a| a == "--open"));
+    let background = args.iter().any(|a| a == "--background");
+    let open = !restarted && !background && (cfg!(windows) || args.iter().any(|a| a == "--open"));
     let port = match args.iter().position(|a| a == "--port").map(|i| args.get(i + 1).and_then(|p| p.parse().ok())) {
         None => DEFAULT_PORT,
         Some(Some(p)) => p,
         Some(None) => {
-            eprintln!("Usage: commander [--open] [--port NUMBER] [--version]");
+            eprintln!("Usage: commander [--open | --background] [--port NUMBER] [--version]");
             std::process::exit(2);
         }
     };
@@ -1521,6 +1940,17 @@ fn main() {
     let app = Arc::new(App::load(port, settings.join("commander/servers.json"), &usual_places));
     println!("Commander: {url}");
     browser();
+    // A thread per look, so a slow restart or Discord doesn't hold up the other servers. `watch` never overlaps itself.
+    let watched = app.clone();
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_secs(5));
+            let (servers, now) = (watched.servers.lock().unwrap().clone(), minute_of_day());
+            for p in servers {
+                thread::spawn(move || p.watch(now));
+            }
+        }
+    });
     // Several workers, because a restart keeps one busy until the server has stopped.
     let workers: Vec<_> = (0..4)
         .map(|_| {
@@ -1728,6 +2158,28 @@ mod tests {
         draft["draft"] = json!(true);
         assert_eq!(pick(json!([draft])), None);
         assert_eq!(pick(json!({"message": "Not Found"})), None);
+    }
+
+    #[test]
+    fn plans_and_reads_automation() {
+        let times = json!(["00:01", "06:00"]);
+        assert!(is_due(&times, 359, 360) && is_due(&times, 358, 361) && is_due(&times, 1439, 1));
+        assert!(!is_due(&times, 360, 360) && !is_due(&times, 360, 361) && !is_due(&times, 358, 359));
+        assert!(!is_due(&times, 300, 480)); // the computer slept
+        assert!((0..1440).contains(&minute_of_day()));
+
+        let auto = automation(&json!({"times": ["6:05", "06:05", "0:00"], "crash": true})).unwrap();
+        assert_eq!((&auto["times"], &auto["crash"], &auto["names"]), (&json!(["00:00", "06:05"]), &json!(true), &json!(false)));
+        assert!(["24:00", "6", "6:5", "-1:00"].iter().all(|t| automation(&json!({"times": [t]})).is_err()));
+        assert_eq!(webhook_path("https://ptb.discord.com/api/webhooks/1/a-B_c"), Some("/api/webhooks/1/a-B_c"));
+        let wrong = ["https://discord.com.evil.example/api/webhooks/1/a", "https://discord.com/api/webhooks/1/a\"\nurl", "https://discord.com/x"];
+        assert!(wrong.iter().all(|w| webhook_path(w).is_none()));
+        assert_eq!(plain("a_b\n[c]"), "a\\_b\\[c\\]");
+
+        assert!(ended_well("1 RPL          : Replication finished.\n2 RESOURCES (E): ==== Resource leaks ====\n"));
+        assert!(!ended_well("1 ENGINE       : Game destroyed.\n"));
+        assert!(shared_mods("[]").is_err() && shared_mods(r#"[{"modId": "../x"}]"#).is_err());
+        assert_eq!(shared_mods(r#"{"game": {"mods": [{"modId": "aaaaaaaaaaaaaaaa", "x": 1}]}}"#).unwrap(), [json!({"modId": "A".repeat(16)})]);
     }
 
     #[test]
