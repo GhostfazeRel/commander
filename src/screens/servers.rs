@@ -121,6 +121,8 @@ pub fn draw(w: &mut Window) {
     watch(w);
     let mut s = std::mem::take(&mut w.screens.servers);
     let none = w.servers.is_empty();
+    // Removing the last server is no first start; the welcome would move the buttons under the mouse.
+    s.introduced |= !none;
     if !s.introduced && none && !w.looking && w.looked.is_some() && w.trouble.is_empty() {
         (s.introduced, s.open, s.first) = (true, true, true);
     }
@@ -351,6 +353,9 @@ mod tests {
         h.run_steps(5);
         h.get_all_by_label("Remove").last().unwrap().click();
         until(&mut h, |w| w.servers.is_empty() && w.server.is_empty());
+        until(&mut h, |w| !w.looking && w.looked.is_some());
+        h.run_steps(3);
+        assert!(!h.state().screens.servers.first, "no welcome after removing the last server");
         h.get_by_label("Add a server").click();
         h.run_steps(20);
         h.state_mut().screens.servers.form.as_mut().unwrap().dir = dir.to_string_lossy().into_owned();
@@ -368,6 +373,7 @@ mod tests {
         (w.looking, w.server, w.state) = (false, String::new(), Value::Null);
         w.looked = Some(Instant::now() + Duration::from_secs(600));
         w.servers = vec![];
+        w.screens.servers.introduced = false;
         w.screens.servers.polled = w.looked;
         h.run_steps(5);
         h.get_by_label("Install a new server");

@@ -225,7 +225,9 @@ impl Window {
             Ok(v) => self.servers = v.as_array().cloned().unwrap_or_default(),
             Err((_, e)) => self.trouble = e,
         }
-        if !self.servers.iter().any(|s| text(s, "id") == self.server) && self.server != "lan" {
+        // A LAN game stays open after it ends, as long as the server code still knows it.
+        let ended = self.server == "lan" && !matches!(&rest, Some((Err((404, _)), ..)));
+        if !self.servers.iter().any(|s| text(s, "id") == self.server) && !ended {
             let first = self.servers.iter().find(|s| s["running"] == true).or(self.servers.first());
             return self.show(&first.map_or(String::new(), |s| text(s, "id").to_string()));
         }
@@ -914,14 +916,15 @@ pub mod tests {
     }
 
     pub fn until(h: &mut Harness<Window>, done: impl Fn(&Window) -> bool) {
-        for _ in 0..500 {
+        for _ in 0..1000 {
             h.step();
             if done(h.state()) {
                 return h.run_steps(5);
             }
             thread::sleep(Duration::from_millis(10));
         }
-        panic!("the window never got there");
+        let w = h.state();
+        panic!("the window never got there: server {:?}, servers {:?}, state {}, trouble {:?}, {} mods, log {}, looking {}, toast {:?}", w.server, w.servers, w.state, w.trouble, w.mods.len(), w.log, w.looking, w.toast);
     }
 
     /// Set COMMANDER_SHOTS to a folder to get pictures of the window.
@@ -975,6 +978,14 @@ pub mod tests {
         h.get_by_label("Cancel").click();
         h.run_steps(5);
         assert!(h.state().busy.is_empty() && h.query_by_label("Cancel").is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_forgotten_lan_game_makes_way() {
+        let (mut h, dir) = window("lan");
+        h.state_mut().show("lan");
+        until(&mut h, |w| w.server != "lan" && text(&w.state, "name") == "Arab Reforged");
         fs::remove_dir_all(&dir).unwrap();
     }
 

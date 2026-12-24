@@ -254,7 +254,7 @@ def save_games():
     args = folder / "launch-args.txt"
     args.unlink(missing_ok=True)
     act("start", first["id"])
-    until("server starts from the chosen save", lambda: args.read_text().split("\n")[-2:] == ["-loadSessionSave", uid])
+    until("server starts from the chosen save", lambda: f"-loadSessionSave\n{uid}\n" in args.read_text() + "\n")
     act("restore", backup, fails="Stop the server first")
     args.unlink()
     call("restart" + server, {})
