@@ -14,8 +14,8 @@ echo "$notes" | grep -qE '^[+=-] ' || { echo "Add a \"## $1\" list to CHANGELOG.
 wait=0
 if [ -n "$2" ]; then
     at="$(date -d "$2" +%s)" || exit 1
-    wait=$(( (at - $(date +%s)) / 60 - 6 )) # GitHub starts counting after its tests, which take about 6 minutes
-    [ "$wait" -ge 1 ] && [ "$wait" -le 43200 ] || { echo "Pick a time between 10 minutes and 30 days from now."; exit 1; }
+    wait=$(( (at - $(date +%s)) / 60 - 23 )) # GitHub starts counting after its tests, which take about 23 minutes
+    [ "$wait" -ge 1 ] && [ "$wait" -le 43200 ] || { echo "Pick a time between 25 minutes and 30 days from now."; exit 1; }
 fi
 sed -i "s/^version = \".*\"/version = \"$1\"/" Cargo.toml
 cargo test
