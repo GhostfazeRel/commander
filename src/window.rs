@@ -552,7 +552,9 @@ impl Window {
     fn draw_speed(&mut self, ui: &mut Ui, rect: Rect) {
         let on = self.state["running"] == true;
         let live = on && self.run.is_empty();
-        let points: Vec<[f64; 4]> = list(&self.stats["points"]).iter().map(|p| std::array::from_fn(|i| p[i].as_f64().unwrap_or(0.0))).collect();
+        // With the server off, the newest run is over and would look live. An older run was picked on purpose.
+        let old = !self.run.is_empty();
+        let points: Vec<[f64; 4]> = list(&self.stats["points"]).iter().filter(|_| on || old).map(|p| std::array::from_fn(|i| p[i].as_f64().unwrap_or(0.0))).collect();
         let max = |i: usize| points.iter().map(|p| p[i]).fold(0.0, f64::max);
         let places = self.state["maxPlayers"].as_f64().unwrap_or(0.0);
         ui.painter().rect(rect, 6.0, PANEL, Stroke::new(1.0, LINE), StrokeKind::Inside);
@@ -572,7 +574,9 @@ impl Window {
             if on {
                 ui.label(dim(format!("for {}", uptime(self.state["uptime"].as_f64().unwrap_or(0.0)))));
             }
-            if points.is_empty() && on && self.starting().is_none() {
+            if old && !points.is_empty() {
+                ui.label(dim("Graphs: older run"));
+            } else if points.is_empty() && on && self.starting().is_none() {
                 ui.label(dim("Restart it once to see graphs"));
             }
         });
@@ -1081,6 +1085,20 @@ pub mod tests {
         h.get_by_label("Cancel").click();
         h.run_steps(5);
         assert!(h.state().busy.is_empty() && h.query_by_label("Cancel").is_none());
+
+        use egui_kittest::kittest::NodeT;
+        let lines = |h: &Harness<Window>| h.query_all_by_role(Role::Image).filter(|n| n.accesskit_node().label().is_some_and(|l| l.ends_with("now --"))).count();
+        assert_eq!(lines(&h), 0);
+        h.state_mut().state["running"] = json!(false);
+        h.run_steps(3);
+        h.get_by_label("Stopped");
+        assert_eq!(lines(&h), 3, "a server that is off has no numbers");
+        shot(&mut h, "off");
+        h.state_mut().run = "x".into();
+        h.run_steps(3);
+        h.get_by_label("Graphs: older run");
+        assert_eq!(lines(&h), 0);
+        shot(&mut h, "older-run");
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -2,6 +2,12 @@
 
 `+` added, `=` changed, `-` removed
 
+## 1.0.1
+
+```diff
+= The graphs are empty while the server is off; before, they showed its last run as if it was still on
+```
+
 ## 1.0.0
 
 ```diff
