@@ -686,6 +686,7 @@ impl Panel {
         let old = self.check_rev(body)?;
         let off = self.off_mods()?;
         let mut new = old.clone();
+        let mut deleted = vec![];
         let Some(list) = new["game"]["mods"].as_array_mut() else { return bad("The server config has no mod list.") };
         for c in body["changes"].as_array().map_or(&[][..], |a| a) {
             let (Some(id), Some(on)) = (c["modId"].as_str(), c["on"].as_bool()) else { return bad("Bad change.") };
@@ -694,7 +695,10 @@ impl Panel {
                 return bad(format!("\"{version}\" is not a version. Use numbers and dots, or leave it empty for the newest."));
             }
             let mut at = list.iter().position(|m| mod_id(m) == id);
-            if !on {
+            if c["delete"] == true {
+                deleted.push(id);
+            }
+            if !on || c["delete"] == true {
                 if let Some(i) = at {
                     list.remove(i);
                 }
@@ -717,7 +721,15 @@ impl Panel {
                 m.insert("version".into(), json!(version));
             }
         }
-        self.save_config(&old, &new)?;
+        // Deleting a mod that is off leaves the config as it is.
+        if new != old || deleted.is_empty() {
+            self.save_config(&old, &new)?;
+        }
+        if !deleted.is_empty() {
+            let mut off = self.off_mods()?;
+            off.retain(|o| !deleted.contains(&mod_id(&o["mod"])));
+            write_atomic(&self.off_path(), &to_text(&json!(off))).map_err(fail("Can't save the turned-off mods"))?;
+        }
         Ok(json!({"ok": true}))
     }
 
@@ -2834,6 +2846,22 @@ mod tests {
         p.restore(&json!({"rev": p.read_config().unwrap().1, "name": newest})).unwrap();
         assert_eq!(fs::read_to_string(&p.config).unwrap(), original);
         assert_eq!(p.backup_files().len(), 6);
+        fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    #[test]
+    fn deleted_mods_leave_both_lists() {
+        let p = panel("delete");
+        let original = fs::read_to_string(&p.config).unwrap();
+        change(&p, json!([{"modId": "B", "on": false, "delete": true}, {"modId": "C", "on": false}])).unwrap();
+        let listed = || p.list_mods().unwrap()["mods"].as_array().unwrap().iter().map(|m| mod_id(m).to_string()).collect::<String>();
+        assert_eq!((order(&p).as_str(), listed().as_str()), ("AD", "ADC"));
+        let backups = p.backup_files().len();
+        change(&p, json!([{"modId": "C", "on": false, "delete": true}])).unwrap(); // it was off already
+        assert_eq!((order(&p).as_str(), listed().as_str(), p.backup_files().len()), ("AD", "AD", backups));
+        let oldest = p.backup_files().last().unwrap().0.clone();
+        p.restore(&json!({"rev": p.read_config().unwrap().1, "name": oldest})).unwrap();
+        assert_eq!(fs::read_to_string(&p.config).unwrap(), original);
         fs::remove_dir_all(&p.dir).unwrap();
     }
 

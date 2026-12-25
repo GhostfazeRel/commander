@@ -466,7 +466,7 @@ mod tests {
         h.set_size(vec2(1060.0, 640.0));
         h.run_steps(5);
         shot(&mut h, "add-mods-small");
-        h.state_mut().edits.insert(on, crate::window::Edit { on: false, version: String::new() });
+        h.state_mut().edits.insert(on, crate::window::Edit { on: false, version: String::new(), delete: false });
         h.get_by_label("Add").click();
         h.run_steps(5);
         h.get_by_label("Save or discard your other mod changes first.");

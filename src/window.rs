@@ -51,6 +51,7 @@ struct Question {
 pub struct Edit {
     pub on: bool,
     pub version: String,
+    pub delete: bool,
 }
 
 pub struct Window {
@@ -315,7 +316,7 @@ impl Window {
 
     fn save_mods(&mut self) {
         self.saving = true;
-        let changes: Vec<_> = self.edits.iter().map(|(id, e)| json!({"modId": id, "on": e.on, "version": e.version})).collect();
+        let changes: Vec<_> = self.edits.iter().map(|(id, e)| json!({"modId": id, "on": e.on, "version": e.version, "delete": e.delete})).collect();
         self.ask("mods", Some(json!({"rev": self.rev, "changes": changes})), |w, r| {
             w.saving = false;
             match r {
@@ -374,7 +375,7 @@ impl Window {
         let id = text(m, "modId").to_string();
         let was = saved(m);
         // The version of a mod that is off doesn't matter.
-        if e.on == was.on && (!e.on || e.version == was.version) { self.edits.remove(&id) } else { self.edits.insert(id, e) };
+        if !e.delete && e.on == was.on && (!e.on || e.version == was.version) { self.edits.remove(&id) } else { self.edits.insert(id, e) };
     }
 
     fn update_for(&self, m: &Value) -> Option<String> {
@@ -589,7 +590,7 @@ impl Window {
                     let old = self.outdated();
                     if !old.is_empty() && ui.add(mint_button(format!("Update all ({})", old.len()))).clicked() {
                         for (m, version) in old {
-                            self.edit(&m, Edit { on: true, version });
+                            self.edit(&m, Edit { on: true, version, delete: false });
                         }
                         self.say("Press Save to keep the new versions.");
                     }
@@ -644,6 +645,13 @@ impl Window {
             ui.spacing_mut().item_spacing = vec2(12.0, 2.0);
             let mut touched = switch(ui, &mut e.on, name).changed();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (what, why) = if e.delete { ("Keep", "Don't delete it") } else { ("Delete", "Remove it from this list when you press Save") };
+                let delete = ui.add(small(what, if e.delete { TEXT } else { BAD }).min_size(vec2(76.0, 28.0))).on_hover_text(why);
+                delete.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{what} {name}")));
+                if delete.clicked() {
+                    e = if e.delete { saved(m) } else { Edit { on: false, delete: true, ..e.clone() } };
+                    touched = true;
+                }
                 ui.add_enabled_ui(e.on, |ui| {
                     let version = TextEdit::singleline(&mut e.version).hint_text(RichText::new("newest").color(DIM)).font(mono(12.0)).margin(Margin::symmetric(10, 6)).desired_width(76.0);
                     let field = ui.add(version).on_hover_text("Empty means the newest version");
@@ -660,7 +668,7 @@ impl Window {
                     let more = if needed.len() > 3 { format!(" and {} more", needed.len() - 3) } else { String::new() };
                     let warning = format!("Still needed by {}{more}", needed.iter().take(3).copied().collect::<Vec<_>>().join(", "));
                     let mut job = text::LayoutJob::default();
-                    job.append(name, 0.0, TextFormat::simple(FontId::proportional(14.0), if e.on { TEXT } else { DIM }));
+                    job.append(name, 0.0, TextFormat { strikethrough: if e.delete { Stroke::new(1.0, DIM) } else { Stroke::NONE }, ..TextFormat::simple(FontId::proportional(14.0), if e.on { TEXT } else { DIM }) });
                     if !e.on && !needed.is_empty() {
                         job.append(&warning, 12.0, TextFormat::simple(FontId::proportional(12.0), WARN));
                     }
@@ -670,6 +678,7 @@ impl Window {
                 });
             });
             if touched {
+                e.delete &= !e.on; // turning it on again keeps it
                 e.version = e.version.trim().to_string();
                 self.edit(m, e.clone());
             }
@@ -841,7 +850,7 @@ impl Window {
 }
 
 fn saved(m: &Value) -> Edit {
-    Edit { on: m["on"] == true, version: text(m, "version").to_string() }
+    Edit { on: m["on"] == true, version: text(m, "version").to_string(), delete: false }
 }
 
 impl eframe::App for Window {
@@ -908,7 +917,7 @@ pub mod tests {
         fs::write(dir.join(program), "").unwrap();
         let app = Arc::new(App::load(0, dir.join("servers.json"), &[dir.clone()]));
         let builder = Harness::builder().with_size([1400.0, 880.0]).with_max_steps(200).allow_missing_glyphs();
-        // Only pictures need a graphics driver, and GitHub's machines have none.
+        // Only pictures need a graphics driver, and GitHub's machines have none. Take them with `-- --test-threads=1`: Vulkan's loader crashes when several start at once.
         let builder = if env::var_os("COMMANDER_SHOTS").is_some() { builder.wgpu() } else { builder };
         let mut h = builder.build_eframe(|c| Window::new(app, &c.egui_ctx));
         until(&mut h, |w| !w.mods.is_empty() && !w.log.is_null() && !w.state.is_null());
@@ -951,6 +960,23 @@ pub mod tests {
         h.get_all_by_label("Restore").last().unwrap().click();
         until(&mut h, |w| w.mods.iter().all(|m| m["on"] == true));
         assert!(fs::read_to_string(dir.join("config.json")).unwrap().contains("More AI Options"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mods_can_be_deleted() {
+        let (mut h, dir) = window("delete-mod");
+        h.get_by_label("Delete More AI Options").click();
+        h.run_steps(5);
+        h.get_by_label("Keep More AI Options").click();
+        h.run_steps(5);
+        assert!(h.state().edits.is_empty());
+        h.get_by_label("Delete More AI Options").click();
+        h.run_steps(5);
+        shot(&mut h, "delete-mod");
+        h.get_by_label("Save").click();
+        until(&mut h, |w| w.edits.is_empty() && w.mods.len() == 5);
+        assert!(!fs::read_to_string(dir.join("config.json")).unwrap().contains("More AI Options"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

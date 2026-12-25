@@ -8,6 +8,7 @@
 + Commander is now a real desktop app with its own window, on Windows and Linux
 + Speed graphs: server FPS, players and memory over time
 + Save games: see them, back them up, put a backup back, or start the server from an older one
++ Delete button for mods
 + Tray icon: closing the window keeps Commander running, so automation goes on
 + Desktop alerts when a server crashes, and if you want, when it starts or stops or someone joins
 = Over SSH, start it with "commander --web" to get the page in the browser; without it there is only the window
