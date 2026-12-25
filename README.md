@@ -8,6 +8,7 @@ server, in its own window. Closing the window leaves it running in the tray.
 - **Settings:** server name, scenario, player limit, passwords, view distance and more, without editing the config file.
 - **Presets:** save a mod list with its scenario, and switch between them in one click.
 - **Mods:** search the Arma Workshop and add mods together with the mods they need, turn them on or off, change versions, update or delete them. Warns when another mod still needs one.
+- **Start progress:** see which mod the server is downloading or updating, how far it is, and when players can join.
 - **Problems:** errors that the 5 runs before did not have come first, and the crash reason is shown at the top.
 - **Undo:** every save first copies the config. Restore any copy with one click.
 - **Save games:** back them up, put a backup back, or start the server from an older one.

@@ -1483,6 +1483,8 @@ impl Panel {
             "runs": runs, "run": run, "compared": older.len(), "errors": list,
             "crash": crash_cause(&read_lossy(&self.log_path(run).with_file_name("crash.log"))),
             "crashed": !ended_well(&text),
+            // A game that hosts a LAN game logs other things.
+            "starting": if self.lan.is_none() && !ended_well(&text) { starting(&text) } else { None },
         }))
     }
 
@@ -1767,6 +1769,44 @@ fn later(now: i64, line: &str) -> i64 {
 }
 
 /// FPS, memory in MB and players from a line that the server writes because of -logStats.
+/// How far a server is with starting, from its log. None once players can join.
+fn starting(log: &str) -> Option<Value> {
+    let mut now = json!({"stage": "engine"});
+    let mut count = 0;
+    for line in log.lines() {
+        if stat(line).is_some() {
+            return None;
+        }
+        let Some((before, message)) = line.split_once(": ") else { continue };
+        let message = message.trim();
+        match before.split_whitespace().nth(1) {
+            Some("DEFAULT") if message == "Entered online game state." => return None,
+            Some("BACKEND") => {}
+            _ => continue,
+        }
+        if message == "Required addons are ready to use." {
+            now = json!({"stage": "scenario"});
+        } else if let Some((_, name)) = message.strip_prefix("Addon Download started ").and_then(|m| m.split_once(" - ")) {
+            count += 1;
+            now = json!({"stage": "mods", "mod": name, "count": count});
+        } else if now["stage"] != "mods" {
+            continue;
+        } else if let Some((_, to)) = message.strip_prefix("Updating ").and_then(|m| m.rsplit_once(" to ")) {
+            now["to"] = json!(to);
+        } else if let Some(speed) = message.strip_prefix("Download speed ").and_then(|m| m.strip_suffix(" KB/s")?.parse::<f64>().ok()) {
+            now["speed"] = json!(speed);
+        } else if let Some((name, bar)) = message.rsplit_once(": [")
+            && let Some((percent, size)) = bar.split_once("] ").and_then(|b| b.1.split_once("% "))
+            && let (Ok(percent), Some((have, all))) = (percent.parse::<u64>(), size.trim_end_matches(" MB").split_once('/'))
+        {
+            // "Name: [====>____] 17% 0/2 MB"
+            now["mod"] = json!(name);
+            (now["percent"], now["mb"], now["ofMb"]) = (json!(percent.min(100)), json!(have.parse::<u64>().ok()), json!(all.parse::<u64>().ok()));
+        }
+    }
+    Some(now)
+}
+
 fn stat(line: &str) -> Option<(f64, u64, u64)> {
     // The message has to begin this way, which keeps out chat messages with the same words.
     let message = line.split_once(": ")?.1.strip_prefix("FPS: ")?;
@@ -2847,6 +2887,27 @@ mod tests {
         assert_eq!(fs::read_to_string(&p.config).unwrap(), original);
         assert_eq!(p.backup_files().len(), 6);
         fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    /// Lines from the real server (1.9).
+    #[test]
+    fn follows_a_start() {
+        let mut log = "11:53:34.366 ENGINE       : Game successfully created.\n".to_string();
+        assert_eq!(starting(&log).unwrap(), json!({"stage": "engine"}));
+        log += "11:53:35.952 BACKEND      : Addon Download started 629B2BA37EFFD577 - WCS_Armaments\n\
+                11:54:05.424 BACKEND      : Addon Download started 6AB6AD2668C51E10 - Syria - Murek\n\
+                11:54:05.424 BACKEND      : Updating 6AB6AD2668C51E10 from 1.0.11 to 1.0.14\n";
+        assert_eq!(starting(&log).unwrap(), json!({"stage": "mods", "mod": "Syria - Murek", "count": 2, "to": "1.0.14"}));
+        log += "11:54:45.096 BACKEND      : Download\n\
+                11:54:45.096  BACKEND      : Downloading 1 addons:\n\
+                11:54:45.096  BACKEND      : Syria - Murek: [===============>____] 72% 49/69 MB\n\
+                11:54:45.096  BACKEND      : Download speed 4974.23 KB/s\n";
+        let now = starting(&log).unwrap();
+        assert_eq!((&now["mod"], &now["percent"], &now["mb"], &now["ofMb"], &now["speed"]), (&json!("Syria - Murek"), &json!(72), &json!(49), &json!(69), &json!(4974.23)));
+        log += "11:55:37.431 BACKEND      : Required addons are ready to use.\n";
+        assert_eq!(starting(&log).unwrap(), json!({"stage": "scenario"}));
+        assert!(starting(&format!("{log}11:55:49.573 DEFAULT      : Entered online game state.\n")).is_none());
+        assert!(starting(&format!("{log}11:55:49.573 DEFAULT      : FPS: 60.0, frame time (avg: 16.7 ms), Mem: 2048 kB, Player: 0, AI: 0\n")).is_none());
     }
 
     #[test]

@@ -107,7 +107,8 @@ pub fn draw(w: &mut Window) {
             });
         });
         // What is left of the window under the title, the controls above and the note below.
-        let height = (ui.ctx().content_rect().height() - 120.0 - 44.0 - 110.0).max(120.0);
+        let bar = if w.draw_starting(ui) { 44.0 } else { 0.0 };
+        let height = (ui.ctx().content_rect().height() - 120.0 - 44.0 - 110.0 - bar).max(120.0);
         Frame::new().fill(BG).stroke(Stroke::new(1.0, LINE)).corner_radius(4).inner_margin(10).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let row = ui.fonts_mut(|f| f.row_height(&mono(12.0)));

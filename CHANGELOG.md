@@ -7,6 +7,7 @@
 ```diff
 + Commander is now a real desktop app with its own window, on Windows and Linux
 + Speed graphs: server FPS, players and memory over time
++ Progress bar while the server starts: which mod it downloads, how far it is, and when it loads the scenario
 + Save games: see them, back them up, put a backup back, or start the server from an older one
 + Delete button for mods
 + Tray icon: closing the window keeps Commander running, so automation goes on

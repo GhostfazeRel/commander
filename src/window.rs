@@ -497,6 +497,57 @@ impl Window {
         self.looked = None;
     }
 
+    /// What the server is doing until players can join. Only for the run that is on now.
+    fn starting(&self) -> Option<&Value> {
+        let newest = self.run.is_empty() && self.state["running"] == true && self.stopping.is_none();
+        Some(&self.log["starting"]).filter(|s| newest && s.is_object())
+    }
+
+    /// A progress bar while the server starts. Says whether it is there.
+    pub fn draw_starting(&self, ui: &mut Ui) -> bool {
+        let Some(s) = self.starting() else { return false };
+        let name = text(s, "mod");
+        let what = match text(s, "stage") {
+            "mods" if s["to"].is_string() => format!("Updating {name} to {}", text(s, "to")),
+            "mods" => format!("Downloading {name}"),
+            "scenario" => "Mods are ready, loading the scenario".into(),
+            _ => "Starting and checking the mods".into(),
+        };
+        let percent = s["percent"].as_u64();
+        let mut more: Vec<_> = s["count"].as_u64().map(|n| format!("mod {n}")).into_iter().collect();
+        if let Some(p) = percent {
+            more.push(format!("{p}%"));
+            if let (Some(have), Some(all @ 1..)) = (s["mb"].as_u64(), s["ofMb"].as_u64()) {
+                more.push(format!("{have}/{all} MB"));
+            }
+            match s["speed"].as_f64().unwrap_or(0.0) {
+                v if v >= 1000.0 => more.push(format!("{:.1} MB/s", v / 1000.0)),
+                v if v >= 1.0 => more.push(format!("{v:.0} KB/s")),
+                _ => {}
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(more.join(" · ")).font(mono(11.5)).color(DIM));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(Label::new(RichText::new(&what).size(13.0)).truncate()));
+            });
+        });
+        let (rect, bar) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+        bar.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, true, format!("Server start: {what}")));
+        ui.painter().rect_filled(rect, 3.0, LINE);
+        let part = |from: f32, to: f32| Rect::from_x_y_ranges(rect.lerp_inside(vec2(from, 0.0)).x..=rect.lerp_inside(vec2(to, 0.0)).x, rect.y_range());
+        if let Some(p) = percent {
+            ui.painter().rect_filled(part(0.0, p as f32 / 100.0), 3.0, MINT);
+        } else {
+            // No number to show, so something moves along to say that it goes on.
+            let at = (ui.input(|i| i.time) / 1.8).fract() as f32 * 1.25;
+            ui.painter().rect_filled(part((at - 0.25).max(0.0), at.min(1.0)), 3.0, MINT);
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+        ui.add_space(8.0);
+        true
+    }
+
     /// Server, FPS, players and memory, each with its line over time.
     fn draw_speed(&mut self, ui: &mut Ui, rect: Rect) {
         let on = self.state["running"] == true;
@@ -516,12 +567,12 @@ impl Window {
         }
         ui.scope_builder(UiBuilder::new().max_rect(column(0).shrink2(vec2(26.0, 18.0))), |ui| {
             ui.horizontal(|ui| ui.label(label("Server")));
-            let (word, color) = if self.state.is_null() { ("--", TEXT) } else if on { ("Running", MINT) } else if self.server == "lan" { ("Ended", TEXT) } else { ("Stopped", TEXT) };
+            let (word, color) = if self.state.is_null() { ("--", TEXT) } else if self.starting().is_some() { ("Starting", WARN) } else if on { ("Running", MINT) } else if self.server == "lan" { ("Ended", TEXT) } else { ("Stopped", TEXT) };
             ui.label(readout(word, color));
             if on {
                 ui.label(dim(format!("for {}", uptime(self.state["uptime"].as_f64().unwrap_or(0.0)))));
             }
-            if points.is_empty() && on {
+            if points.is_empty() && on && self.starting().is_none() {
                 ui.label(dim("Restart it once to see graphs"));
             }
         });
@@ -714,6 +765,7 @@ impl Window {
                 });
             });
             ui.add_space(4.0);
+            self.draw_starting(ui);
             ScrollArea::vertical().id_salt("problems").auto_shrink(false).show(ui, |ui| {
                 if log["run"].is_null() {
                     if !self.state.is_null() {
@@ -960,6 +1012,30 @@ pub mod tests {
         h.get_all_by_label("Restore").last().unwrap().click();
         until(&mut h, |w| w.mods.iter().all(|m| m["on"] == true));
         assert!(fs::read_to_string(dir.join("config.json")).unwrap().contains("More AI Options"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_start_shows_its_progress() {
+        let (mut h, dir) = window("starting");
+        let w = h.state_mut();
+        w.looking = true; // no more looks, so our values stay
+        (w.state["running"], w.state["uptime"]) = (json!(true), json!(70));
+        w.log["starting"] = json!({"stage": "engine"});
+        h.run_steps(3);
+        h.get_by_label("Starting");
+        h.get_by_role_and_label(Role::ProgressIndicator, "Server start: Starting and checking the mods");
+        shot(&mut h, "starting-engine");
+        h.state_mut().log["starting"] = json!({"stage": "mods", "mod": "Middle East Insurgents", "count": 4, "to": "1.3.6", "percent": 72, "mb": 49, "ofMb": 69, "speed": 4974.23});
+        h.run_steps(3);
+        h.get_by_label("mod 4 · 72% · 49/69 MB · 5.0 MB/s");
+        shot(&mut h, "starting-mods");
+        screens::log::open(h.state_mut());
+        h.run_steps(10);
+        shot(&mut h, "starting-log");
+        h.state_mut().log["starting"] = Value::Null;
+        h.run_steps(3);
+        h.get_by_label("Running");
         fs::remove_dir_all(&dir).unwrap();
     }
 
