@@ -742,7 +742,7 @@ impl Window {
             let newest = self.run.is_empty();
             ui.horizontal(|ui| {
                 ui.set_min_height(36.0);
-                ui.label(label("Problems"));
+                let title = ui.label(label("Problems")).id;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let runs = list(&log["runs"]);
                     if runs.is_empty() {
@@ -758,7 +758,7 @@ impl Window {
                         for (i, r) in runs.iter().filter_map(Value::as_str).enumerate() {
                             ui.selectable_value(&mut self.run, if i == 0 { String::new() } else { r.to_string() }, name(i, r));
                         }
-                    });
+                    }).response.labelled_by(title);
                     if before != self.run {
                         self.looked = None;
                     }
@@ -990,6 +990,7 @@ pub mod tests {
 
     /// Set COMMANDER_SHOTS to a folder to get pictures of the window.
     pub fn shot(h: &mut Harness<Window>, name: &str) {
+        h.check_accessibility();
         if let Ok(to) = env::var("COMMANDER_SHOTS") {
             h.render().unwrap().save(std::path::Path::new(&to).join(format!("{name}.png"))).unwrap();
         }
