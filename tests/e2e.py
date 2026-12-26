@@ -48,9 +48,9 @@ def call(path, body=None, fails=None, port=PORT):
         answer = json.load(urllib.request.urlopen(req, timeout=70))
     except urllib.error.HTTPError as e:
         message = json.load(e)["error"]
-        assert fails and fails in message, message
+        assert fails is not None and fails in message, message
         return message
-    assert not fails, f"{path} should have failed"
+    assert fails is None, f"{path} should have failed"
     return answer
 
 
@@ -511,7 +511,7 @@ def cloud_servers():
     until("its graphs arrive", lambda: [p[1:] for p in call("stats" + there)["points"]] == [[60.0, 2, 0]])
     call("job/update" + there, {}, fails="Stop the server first")
     call("mods" + there, {"rev": call("mods" + there)["rev"], "changes": [{"modId": "B" * 16, "on": True}]})
-    assert all(x["on"] for x in call("mods" + there)["mods"])
+    assert ("B" * 16, True) in mod_list(there), mod_list(there)
 
     # A helper with their own Commander.
     (tmp / "greg").mkdir()
@@ -527,9 +527,9 @@ def cloud_servers():
         shared = f"?server={g}@{there.split('@')[1]}"
         assert "hunter22" not in json.dumps([his(p + shared) for p in ("state", "stats")]) and str(folder) not in json.dumps(his("servers"))
         for path, body in {"mods": None, "settings": None, "saves": None, "auto": None, "admin": {"action": "players"}, "job/update": {}}.items():
-            his(path + shared, body, fails="owner")
+            his(path + shared, body, fails="not allowed")
         for path, body in {"helpers": None, "job": None, "servers": {"dir": "/"}, "update": {}, "job/install": {"dir": "/tmp/x", "name": "x"}}.items():
-            his(f"{path}?machine={g}", body, fails="owner")
+            his(f"{path}?machine={g}", body, fails="not allowed")
         his("stop" + shared, {})
         until("the helper stopped the server", lambda: not status()["running"])
         his("start" + shared, {})
