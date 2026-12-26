@@ -1,23 +1,15 @@
 //! What Commander does on the desktop besides its window: the tray icon, alerts, and saying why there is no window.
 
-use crate::server::{App, call};
+use crate::server::{App, DESKTOP, Desktop, call};
 use crate::window;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
 
-/// Off with --web, so nothing pops up on a machine that is used over SSH.
-static ON: AtomicBool = AtomicBool::new(false);
-
-pub fn on() -> bool {
-    ON.load(Ordering::Relaxed)
-}
-
 /// Turn on alerts and put the icon in the tray. A desktop without a tray is fine.
 pub fn start(app: Arc<App>, show: Sender<()>) {
-    ON.store(true, Ordering::Relaxed);
+    let _ = DESKTOP.set(Desktop { notify, remove });
     os::tray(app, show);
 }
 
@@ -37,12 +29,6 @@ fn quit(app: Arc<App>) {
     });
 }
 
-/// The news whose switch is on in a server's automation, as one text.
-pub fn chosen(auto: &Value, news: &[(&str, String)]) -> Option<String> {
-    let lines: Vec<_> = news.iter().filter(|n| auto[n.0] == true).map(|n| n.1.as_str()).collect();
-    (!lines.is_empty()).then(|| lines.join("\n"))
-}
-
 /// A desktop notification. Names from games and configs end up here.
 pub fn notify(title: &str, body: &str) {
     let clean = |text: &str| text.chars().filter(|c| !c.is_control() || *c == '\n').take(300).collect::<String>();
@@ -51,10 +37,9 @@ pub fn notify(title: &str, body: &str) {
 
 /// The window didn't open. Never disappear without saying why.
 pub fn no_window(why: &str) {
-    let program = if cfg!(windows) { "commander.exe" } else { "commander" };
     os::problem(&format!(
-        "Commander can't open its window: {why}\nIt needs a desktop and a working graphics driver. Without them, for example over SSH, \
-         quit a Commander that still runs and start it with --web to use it in the browser: {program} --web"
+        "Commander can't open its window: {why}\nIt needs a desktop and a working graphics driver. To control a machine without them, install commander-server there and use Commander on your own PC: \
+         https://github.com/GhostfazeRel/commander#cloud-servers"
     ));
 }
 
@@ -335,14 +320,8 @@ mod os {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
-    fn alerts_follow_the_switches() {
-        let news = [("notifyCrash", "Crashed.".to_string()), ("notifyJoin", "Joined: Al".to_string())];
-        assert_eq!(chosen(&json!({"notifyCrash": true, "notifyJoin": false}), &news).unwrap(), "Crashed.");
-        assert_eq!(chosen(&json!({"notifyCrash": true, "notifyJoin": true}), &news).unwrap(), "Crashed.\nJoined: Al");
-        assert!(chosen(&json!({"notifyStartStop": true}), &news).is_none());
-        assert_eq!(icon(32).len(), 32 * 32 * 4);
+    fn the_icon_has_its_size() {
+        assert_eq!(super::icon(32).len(), 32 * 32 * 4);
     }
 }

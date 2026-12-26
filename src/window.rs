@@ -1,6 +1,7 @@
-//! The desktop window. It gets everything through `server::call`, like the page.
+//! The desktop window. It gets everything through `server::call`.
 
 use crate::screens::{self, Screens};
+pub use crate::server::text;
 use crate::server::{App, Res, VERSION, call};
 use crate::theme::{self, *};
 use eframe::egui::*;
@@ -91,10 +92,6 @@ pub struct Window {
     pub screens: Screens,
     question: Option<Question>,
     toast: Option<(String, Instant)>,
-}
-
-pub fn text<'a>(v: &'a Value, key: &str) -> &'a str {
-    v[key].as_str().unwrap_or("")
 }
 
 pub fn plural(n: usize, word: &str) -> String {

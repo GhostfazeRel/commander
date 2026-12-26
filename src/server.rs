@@ -1,5 +1,7 @@
-//! Everything Commander does with servers. The window and the page both use it through `call`.
+//! Everything Commander does with servers. The window uses it through `call`, and other PCs through `access::remote_call`.
 
+use crate::access::{self, Access};
+use crate::link::{Code, Machine};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::hash_map::DefaultHasher;
@@ -9,7 +11,7 @@ use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
 use sysinfo::{Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -46,6 +48,13 @@ const STEAM: &str = match TEST_GITHUB {
     Some(url) => url,
     None => "https://steamcdn-a.akamaihd.net",
 };
+/// Tells a computer its own address on the internet.
+pub(crate) const PUBLIC_ADDRESS: &str = match TEST_GITHUB {
+    Some(url) => url,
+    None => "https://api.ipify.org",
+};
+/// Only in the builds that tests/e2e.py makes, which control Commander through its local port.
+pub const FOR_TESTS: bool = TEST_GITHUB.is_some();
 /// The Arma Reforger server on Steam.
 const SERVER_APP: &str = "1874900";
 const WORKSHOP: &str = "https://reforger.armaplatform.com/workshop";
@@ -70,16 +79,34 @@ const NO_MODS_SCENARIO: &str = "{59AD59368755F41A}Missions/21_GM_Eden.conf";
 
 pub type Res<T> = Result<T, (u16, String)>;
 
-fn bad<T>(msg: impl Into<String>) -> Res<T> {
+/// What the app adds to this code: alerts, and tidying up its tray icon. commander-server has no desktop.
+pub struct Desktop {
+    pub notify: fn(&str, &str),
+    pub remove: fn(),
+}
+pub static DESKTOP: OnceLock<Desktop> = OnceLock::new();
+
+/// The news whose switch is on in a server's automation, as one text.
+fn chosen(auto: &Value, news: &[(&str, String)]) -> Option<String> {
+    let lines: Vec<_> = news.iter().filter(|n| auto[n.0] == true).map(|n| n.1.as_str()).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+pub(crate) fn bad<T>(msg: impl Into<String>) -> Res<T> {
     Err((400, msg.into()))
 }
 
-fn fail(what: &str) -> impl Fn(std::io::Error) -> (u16, String) + '_ {
+pub(crate) fn fail(what: &str) -> impl Fn(std::io::Error) -> (u16, String) + '_ {
     move |e| (500, format!("{what}: {e}"))
 }
 
+/// The text under a key, or nothing.
+pub fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or("")
+}
+
 /// One server on this machine.
-struct Panel {
+pub struct Panel {
     /// Folder with the server program.
     dir: PathBuf,
     config: PathBuf,
@@ -145,7 +172,7 @@ fn server_program(dir: &Path) -> PathBuf {
     dir.join(format!("{SERVER}{}", env::consts::EXE_SUFFIX))
 }
 
-fn processes() -> System {
+pub(crate) fn processes() -> System {
     let mut s = System::new().expect("this system can list processes");
     let what = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).with_cwd(UpdateKind::Always).with_memory().without_tasks();
     #[cfg(unix)]
@@ -216,12 +243,12 @@ fn ask_to_stop(p: &Process) -> bool {
 unsafe extern "system" {
     fn FreeConsole() -> i32;
     fn AttachConsole(pid: u32) -> i32;
-    pub fn SetConsoleCtrlHandler(handler: *const u8, add: i32) -> i32;
+    fn SetConsoleCtrlHandler(handler: *const u8, add: i32) -> i32;
     fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
 }
 
 #[cfg(windows)]
-pub fn send_ctrl_c(pid: u32) -> bool {
+fn send_ctrl_c(pid: u32) -> bool {
     // SAFETY: plain Win32 calls without pointers to our memory. The null handler makes this process ignore Ctrl+C.
     let sent = unsafe {
         FreeConsole();
@@ -445,7 +472,7 @@ fn hash(text: &str) -> String {
     format!("{:x}", h.finish())
 }
 
-fn epoch(t: SystemTime) -> f64 {
+pub(crate) fn epoch(t: SystemTime) -> f64 {
     t.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
@@ -453,7 +480,7 @@ fn mtime(p: &Path) -> f64 {
     fs::metadata(p).and_then(|m| m.modified()).map_or(0.0, epoch)
 }
 
-fn to_text(v: &Value) -> String {
+pub(crate) fn to_text(v: &Value) -> String {
     let mut out = Vec::new();
     let fmt = serde_json::ser::PrettyFormatter::with_indent(b"    ");
     let mut ser = serde_json::Serializer::with_formatter(&mut out, fmt);
@@ -461,8 +488,28 @@ fn to_text(v: &Value) -> String {
     String::from_utf8(out).expect("JSON is UTF-8")
 }
 
+/// Like `write_atomic`, for secrets: only this user can read the file.
+pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let _ = fs::remove_file(&tmp); // an old one could have other permissions
+    let mut how = fs::File::options();
+    how.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+    let mut f = how.open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(tmp, path)
+}
+
+/// This computer's name, as people know it.
+pub fn computer_name() -> String {
+    System::host_name().unwrap_or_default()
+}
+
 /// Write next to the target, then rename, so a crash never leaves half a file.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     let mut f = fs::File::create(&tmp)?;
     if let Ok(meta) = fs::metadata(path) {
@@ -558,12 +605,21 @@ impl Panel {
     }
 
     /// Two entries with the same config are the same server.
-    fn id(&self) -> String {
+    pub(crate) fn id(&self) -> String {
         hash(&self.config.to_string_lossy())
     }
 
-    fn entry(&self) -> Value {
+    pub(crate) fn entry(&self) -> Value {
         json!({"dir": self.dir, "config": self.config, "profile": self.profile, "args": self.args})
+    }
+
+    /// The name in its config, or nothing if that can't be read.
+    pub(crate) fn name(&self) -> String {
+        self.read_config().map_or(String::new(), |(c, _)| text(&c["game"], "name").to_string())
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.find().is_some()
     }
 
     fn config_name(&self) -> String {
@@ -571,12 +627,12 @@ impl Panel {
     }
 
     /// Mods that left the config, so they can be turned back on in the same place.
-    fn off_path(&self) -> PathBuf {
+    pub(crate) fn off_path(&self) -> PathBuf {
         let name = self.config_name();
         self.config.with_file_name(if name == "config.json" { "panel-mods-off.json".into() } else { format!("panel-mods-off-{name}") })
     }
 
-    fn presets_path(&self) -> PathBuf {
+    pub(crate) fn presets_path(&self) -> PathBuf {
         let name = self.config_name();
         self.config.with_file_name(if name == "config.json" { "panel-presets.json".into() } else { format!("panel-presets-{name}") })
     }
@@ -585,7 +641,7 @@ impl Panel {
         format!("{}.bak-", self.config_name())
     }
 
-    fn read_config(&self) -> Res<(Value, String)> {
+    pub(crate) fn read_config(&self) -> Res<(Value, String)> {
         let text = fs::read_to_string(&self.config).map_err(fail("Can't read the server config"))?;
         match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
             Ok(v) => Ok((v, hash(&text))),
@@ -598,7 +654,7 @@ impl Panel {
     }
 
     /// One of the lists that Commander keeps next to the config. It is empty before the first save.
-    fn read_list(path: &Path) -> Res<Vec<Value>> {
+    pub(crate) fn read_list(path: &Path) -> Res<Vec<Value>> {
         if !path.exists() {
             return Ok(vec![]);
         }
@@ -1023,6 +1079,26 @@ impl Panel {
         Ok(json!({"rev": rev, "backups": list}))
     }
 
+    /// Whether a helper may go back to a backup. It holds the whole config, so it could change what they may not touch.
+    /// `restore` checks "rev", so the config can't become another one in between.
+    pub(crate) fn helper_may_restore(&self, name: &str, settings: bool) -> Res<()> {
+        let known = self.backup_files().iter().any(|(n, _)| n == name);
+        let Some(target) = known.then(|| self.read_backup(name)).flatten() else { return bad("No such backup.") };
+        let rest = |config: &Value| {
+            let mut c = config.clone();
+            match c["game"].as_object_mut() {
+                // Presets, which belong to the mods, bring their scenario.
+                Some(game) if !settings => ["mods", "scenarioId"].iter().for_each(|k| drop(game.shift_remove(*k))),
+                _ => c["game"] = Value::Null,
+            }
+            c
+        };
+        if rest(&self.read_config()?.0) != rest(&target) {
+            return Err((403, "That backup would also change settings that you may not change. Ask the owner.".into()));
+        }
+        Ok(())
+    }
+
     fn restore(&self, body: &Value) -> Res<Value> {
         let _guard = self.lock.lock().unwrap();
         let old = self.check_rev(body)?;
@@ -1163,8 +1239,8 @@ impl Panel {
         let auto = self.auto.lock().unwrap().clone();
         let (webhook, times) = (auto["webhook"].as_str().unwrap_or(""), &auto["times"]);
         let names = auto["names"] == true && !webhook.is_empty();
-        let desktop = crate::desktop::on();
-        let wants = |key: &str| desktop && auto[key] == true;
+        let desktop = DESKTOP.get();
+        let wants = |key: &str| desktop.is_some() && auto[key] == true;
         let join = wants("notifyJoin");
         let alerting = join || wants("notifyCrash") || wants("notifyStartStop");
         if auto["crash"] != true && webhook.is_empty() && times.as_array().is_none_or(|t| t.is_empty()) && !alerting {
@@ -1277,9 +1353,9 @@ impl Panel {
             let name = plain(name.as_str().unwrap_or("Arma server"));
             post(webhook, &news.iter().map(|n| format!("**{name}** {n}")).collect::<Vec<_>>().join("\n"));
         }
-        if desktop && let Some(text) = crate::desktop::chosen(&auto, &alerts) {
+        if let (Some(desktop), Some(text)) = (desktop, chosen(&auto, &alerts)) {
             let name = self.read_config().map_or(Value::Null, |c| c.0["game"]["name"].clone());
-            crate::desktop::notify(name.as_str().unwrap_or("Arma server"), &text);
+            (desktop.notify)(name.as_str().unwrap_or("Arma server"), &text);
         }
     }
 
@@ -1359,6 +1435,15 @@ impl Panel {
 
     fn online(&self) -> Res<Vec<(u32, String, String)>> {
         Ok(parse_players(&self.command("players")?))
+    }
+
+    /// The name of a player for the list of who did what, or the id if they aren't online.
+    pub(crate) fn player_name(&self, uid: &str) -> String {
+        if uid.is_empty() {
+            return String::new();
+        }
+        let found = self.online().ok().and_then(|all| all.into_iter().find(|p| p.1 == uid)).map(|p| p.2);
+        found.unwrap_or_else(|| uid.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(36).collect())
     }
 
     fn admin(&self, body: &Value) -> Res<Value> {
@@ -1596,7 +1681,7 @@ fn valid_version(v: &str) -> bool {
 }
 
 /// Download with curl, so the panel needs no TLS library of its own.
-fn curl(args: &[&str], urls: &[String]) -> Option<Vec<u8>> {
+pub(crate) fn curl(args: &[&str], urls: &[String]) -> Option<Vec<u8>> {
     let mut c = tool("curl");
     if cfg!(not(windows)) {
         c.arg("--compressed"); // the curl that comes with Windows can't do this
@@ -1903,6 +1988,16 @@ fn players(log: &str) -> Vec<String> {
 
 pub struct App {
     pub port: u16,
+    /// "commander", or "commander-server" without a window on a cloud machine. Also the start of its release files' names.
+    pub program: &'static str,
+    /// Who may connect from other PCs.
+    pub access: Access,
+    /// Other computers whose servers we control.
+    machines: Mutex<Vec<Arc<Machine>>>,
+    /// Set when the list of them can't be read. It isn't overwritten then.
+    machines_broken: Option<String>,
+    /// A server that is being copied to a cloud machine.
+    pub(crate) moving: Mutex<Value>,
     file: PathBuf,
     servers: Mutex<Vec<Arc<Panel>>>,
     /// The last LAN game, kept after it ends so its log and crash reason can still be read.
@@ -1929,7 +2024,14 @@ struct Job {
 
 impl App {
     pub fn load(port: u16, file: PathBuf, usual_places: &[PathBuf]) -> App {
-        let mut app = App { port, file, servers: Mutex::new(vec![]), lan: Mutex::new(None), broken: None, update: Mutex::new(None), job: Mutex::default() };
+        let (machines, machines_broken) = match Self::load_machines(&file.with_file_name("machines.json")) {
+            Ok(list) => (list, None),
+            Err(e) => (vec![], Some(e)),
+        };
+        let mut app = App {
+            port, program: "commander", access: Access::load(&file.with_file_name("")), machines: Mutex::new(machines), machines_broken, moving: Mutex::default(), file,
+            servers: Mutex::new(vec![]), lan: Mutex::new(None), broken: None, update: Mutex::new(None), job: Mutex::default(),
+        };
         let list: Res<Vec<Panel>> = match fs::read_to_string(&app.file) {
             Ok(text) => match serde_json::from_str::<Vec<Value>>(&text) {
                 Ok(entries) => entries.iter().map(Panel::new).collect(),
@@ -1961,11 +2063,17 @@ impl App {
         fs::create_dir_all(dir).and_then(|_| write_atomic(&self.file, &text)).map_err(fail("Can't save the server list"))
     }
 
+    pub(crate) fn readable(&self) -> Res<()> {
+        self.broken.as_ref().map_or(Ok(()), |e| Err((500, e.clone())))
+    }
+
+    pub(crate) fn panels(&self) -> Vec<Arc<Panel>> {
+        self.servers.lock().unwrap().clone()
+    }
+
     fn list(&self) -> Res<Value> {
-        if let Some(e) = &self.broken {
-            return Err((500, e.clone()));
-        }
-        let servers = self.servers.lock().unwrap().clone();
+        self.readable()?;
+        let servers = self.panels();
         let rows = servers.iter().map(|p| {
             let mut row = p.entry();
             row["id"] = json!(p.id());
@@ -1974,7 +2082,127 @@ impl App {
             row
         });
         let lan = self.find_lan().map(|_| json!({"id": LAN, "name": "LAN game", "running": true}));
-        Ok(rows.chain(lan).collect())
+        let mine: Vec<Value> = rows.chain(lan).collect();
+        Ok(mine.into_iter().chain(self.cloud_rows()).collect())
+    }
+
+    // ---------- other computers ----------
+
+    fn load_machines(file: &Path) -> Result<Vec<Arc<Machine>>, String> {
+        let trouble = |why: String| format!("Can't read the list of cloud machines, {}: {why}", file.display());
+        match fs::read_to_string(file) {
+            Ok(text) => {
+                let list: Vec<Value> = serde_json::from_str(&text).map_err(|e| trouble(e.to_string()))?;
+                list.iter().map(|v| Machine::load(v).map(Arc::new).ok_or_else(|| trouble("an entry is damaged".into()))).collect()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(trouble(e.to_string())),
+        }
+    }
+
+    fn save_machines(&self, list: &[Arc<Machine>]) -> Res<()> {
+        if let Some(e) = &self.machines_broken {
+            return Err((500, e.clone()));
+        }
+        let text = to_text(&list.iter().map(|m| m.save()).collect());
+        fs::create_dir_all(self.file.with_file_name("")).and_then(|_| write_private(&self.file.with_file_name("machines.json"), &text)).map_err(fail("Can't save the list of cloud machines"))
+    }
+
+    fn machine(&self, id: &str) -> Res<Arc<Machine>> {
+        self.machines.lock().unwrap().iter().find(|m| m.id == id).cloned().ok_or((404, "That computer is not in the list.".into()))
+    }
+
+    /// The servers on other computers, from their last answers. New answers come in the background,
+    /// so a computer that is off doesn't hold up the others. Only the very first ones are waited for, shortly.
+    fn cloud_rows(&self) -> Vec<Value> {
+        let machines = self.machines.lock().unwrap().clone();
+        machines.iter().for_each(|m| m.refresh());
+        let begin = Instant::now();
+        while machines.iter().any(|m| !m.known()) && begin.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let mut out = vec![];
+        for m in machines {
+            let seen = m.seen.lock().unwrap();
+            for row in seen.last["servers"].as_array().map_or(&[][..], |a| a) {
+                let id = text(row, "id");
+                // It becomes part of our own requests.
+                if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    continue;
+                }
+                let away = seen.trouble.is_some();
+                let mut row = row.clone();
+                (row["id"], row["machine"], row["machineName"]) = (json!(format!("{}@{id}", m.id)), json!(m.id), json!(m.name));
+                (row["owner"], row["rights"], row["away"]) = (seen.last["owner"].clone(), seen.last["rights"].clone(), json!(away));
+                if away {
+                    row["running"] = json!(false);
+                }
+                out.push(row);
+            }
+        }
+        out
+    }
+
+    /// The computers themselves, for the server list.
+    fn list_machines(&self) -> Res<Value> {
+        if let Some(e) = &self.machines_broken {
+            return Err((500, e.clone()));
+        }
+        let machines = self.machines.lock().unwrap().clone();
+        let row = |m: &Arc<Machine>| {
+            let seen = m.seen.lock().unwrap();
+            json!({"id": m.id, "name": m.name, "host": m.host, "port": m.port, "owner": seen.last["owner"], "version": seen.last["version"], "program": seen.last["program"],
+                "rights": seen.last["rights"], "known": !seen.last.is_null(), "refused": seen.refused, "trouble": seen.trouble.as_ref().map(|t| &t.1)})
+        };
+        Ok(json!({"machines": machines.iter().map(row).collect::<Vec<_>>(), "moving": *self.moving.lock().unwrap()}))
+    }
+
+    fn change_machines(&self, body: &Value) -> Res<Value> {
+        let id = text(body, "id");
+        let replace = |new: Arc<Machine>| {
+            let mut machines = self.machines.lock().unwrap();
+            let mut list = machines.clone();
+            match list.iter().position(|m| m.id == new.id) {
+                Some(i) => list[i] = new.clone(),
+                None => list.push(new.clone()),
+            }
+            self.save_machines(&list)?;
+            *machines = list;
+            Ok(json!({"id": new.id, "name": new.name}))
+        };
+        match text(body, "action") {
+            "pair" => {
+                let Some(code) = Code::parse(text(body, "code")) else { return bad("That is not a whole code. It starts with CMDR- and is one long word. Copy all of it.") };
+                self.save_machines(&self.machines.lock().unwrap())?; // the code works once, so find out first whether its key can be kept
+                replace(Arc::new(Machine::pair(&code)?))
+            }
+            "address" => {
+                let typed = text(body, "address").trim();
+                let (host, port) = match typed.rsplit_once(':').filter(|(h, _)| !h.contains(':')) {
+                    Some((host, port)) => (host, port.parse::<u16>().ok()),
+                    None => (typed, None),
+                };
+                let old = self.machine(id)?;
+                let mut saved = old.save();
+                (saved["host"], saved["port"]) = (json!(host), json!(port.unwrap_or(old.port)));
+                let Some(new) = Machine::load(&saved) else { return bad("That is not an address. It looks like 203.0.113.7 or arma.example.com, maybe with :8792 behind it.") };
+                replace(Arc::new(new))
+            }
+            "retry" => {
+                let m = self.machine(id)?;
+                m.retry();
+                m.refresh();
+                Ok(json!({"ok": true}))
+            }
+            "forget" => {
+                let mut machines = self.machines.lock().unwrap();
+                let list: Vec<_> = machines.iter().filter(|m| m.id != id).cloned().collect();
+                self.save_machines(&list)?;
+                *machines = list;
+                Ok(json!({"ok": true}))
+            }
+            _ => bad("Unknown action."),
+        }
     }
 
     /// The game this PC hosts right now. Commander never starts one.
@@ -2012,7 +2240,7 @@ impl App {
 
     /// Add a server, or replace the one whose id is given. Never touches the server's own files.
     fn put(&self, body: &Value) -> Res<Value> {
-        self.list()?;
+        self.readable()?;
         let new = Panel::new(body)?;
         new.check_files()?;
         let id = new.id();
@@ -2031,15 +2259,21 @@ impl App {
         }
         self.save(&list)?;
         *servers = list;
+        drop(servers);
+        if let Some(old) = body["id"].as_str().filter(|old| !old.is_empty() && *old != id) {
+            self.access.server_changed(old, Some(&id));
+        }
         Ok(json!({"id": id}))
     }
 
     fn forget(&self, body: &Value) -> Res<Value> {
-        self.list()?;
+        self.readable()?;
         let mut servers = self.servers.lock().unwrap();
         let list: Vec<_> = servers.iter().filter(|p| body["id"] != p.id()).cloned().collect();
         self.save(&list)?;
         *servers = list;
+        drop(servers);
+        self.access.server_changed(text(body, "id"), None);
         Ok(json!({"ok": true}))
     }
 
@@ -2048,13 +2282,16 @@ impl App {
         let mut out = panel.auto.lock().unwrap().clone();
         let webhook = out["webhook"].take();
         out["webhook"] = json!(webhook != "");
-        out["startup"] = json!(startup_is_on());
+        // commander-server always starts with its machine; its installer takes care of that.
+        if self.program == "commander" {
+            out["startup"] = json!(startup_is_on());
+        }
         out
     }
 
     /// A missing "webhook" keeps the saved link. A new link must work, which a first message shows.
     fn set_automation(&self, panel: &Panel, body: &Value) -> Res<Value> {
-        self.list()?;
+        self.readable()?;
         let old = panel.auto.lock().unwrap().clone();
         let mut wanted = body.clone();
         if wanted["webhook"].is_null() {
@@ -2071,7 +2308,7 @@ impl App {
         if !webhook.is_empty() && new["webhook"] != old["webhook"] && !post(webhook, "Commander will post here when the server starts, stops or crashes.") {
             return Err((502, "Discord didn't accept that link, so nothing was saved. Check the link and your internet connection.".into()));
         }
-        if let Some(on) = body["startup"].as_bool().filter(|on| *on != startup_is_on()) {
+        if let Some(on) = body["startup"].as_bool().filter(|on| self.program == "commander" && *on != startup_is_on()) {
             set_startup(on, self.port)?;
         }
         let servers = self.servers.lock().unwrap();
@@ -2104,10 +2341,10 @@ impl App {
 const LOAD_SAVE: &str = "-loadSessionSave";
 
 /// One savepoint folder. The game keeps everything about a save in it.
-struct Save {
+pub(crate) struct Save {
     /// "scenario/playthroughNNN/savepointNNN".
-    id: String,
-    path: PathBuf,
+    pub(crate) id: String,
+    pub(crate) path: PathBuf,
     meta: Value,
     time: u64,
     size: u64,
@@ -2163,7 +2400,7 @@ fn savepoints(root: &Path) -> Vec<Save> {
     out
 }
 
-fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::create_dir(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
@@ -2197,6 +2434,10 @@ fn launch_args<'a>(own: &'a str, save: Option<&'a str>) -> Vec<&'a str> {
 }
 
 impl Panel {
+    pub(crate) fn saves(&self) -> Vec<Save> {
+        savepoints(&self.save_root())
+    }
+
     fn save_root(&self) -> PathBuf {
         self.profile.join("profile").join(".save").join("game")
     }
@@ -2381,7 +2622,9 @@ fn runs_from(dir: &Path) -> bool {
 impl App {
     fn job(&self) -> Value {
         let j = self.job.lock().unwrap();
-        let folder = home().join("arma-reforger-server");
+        // The first one that has no server yet.
+        let names = std::iter::once("arma-reforger-server".to_string()).chain((2..100).map(|n| format!("arma-reforger-server-{n}")));
+        let folder = names.map(|n| home().join(n)).find(|f| !f.join("config.json").exists());
         json!({"running": j.running, "text": j.text, "percent": j.percent, "error": j.error, "server": j.server, "folder": folder})
     }
 
@@ -2393,11 +2636,16 @@ impl App {
     }
 
     /// Install a server into an empty folder, give it a config and add it to the list.
+    /// With "from", it gets the config and saves that another computer sent; see moving.rs.
     fn install_server(self: &Arc<Self>, body: &Value) -> Res<Value> {
-        self.list()?;
+        self.readable()?;
         let Some(dir) = typed_path(&body["dir"]) else { return bad("The server folder must be a full path.") };
-        let name = body["name"].as_str().unwrap_or("").trim().to_string();
-        if name.is_empty() || name.chars().count() > 100 || name.contains(char::is_control) {
+        let moved = body["from"].as_str().map(String::from);
+        let name = match &moved {
+            Some(token) => self.moved_name(token)?,
+            None => text(body, "name").trim().to_string(),
+        };
+        if moved.is_none() && name.is_empty() || name.chars().count() > 100 || name.contains(char::is_control) {
             return bad("The server name must have 1 to 100 letters.");
         }
         if dir.join("config.json").exists() {
@@ -2410,6 +2658,8 @@ impl App {
         if in_steam_library(&dir) {
             return bad("Pick a folder outside your Steam library.");
         }
+        self.no_job()?;
+        self.clear_moves(moved.as_deref().unwrap_or(""));
         fs::create_dir_all(&dir).map_err(fail("Can't make that folder"))?;
         let folder = dir.clone();
         self.start_job(dir, move |app| {
@@ -2419,7 +2669,9 @@ impl App {
                 "game": {"name": name, "password": "", "scenarioId": NO_MODS_SCENARIO, "maxPlayers": 32, "visible": true,
                     "gameProperties": {"battlEye": true}, "mods": []}});
             let path = folder.join("config.json");
-            if !path.exists() {
+            if let Some(token) = moved.filter(|_| !path.exists()) {
+                app.unpack(&token, &folder, port, app.free_rcon_port())?;
+            } else if !path.exists() {
                 write_atomic(&path, &to_text(&config)).map_err(fail("Can't write the server config"))?;
             }
             Ok(app.put(&json!({"dir": folder}))?["id"].as_str().unwrap_or("").to_string())
@@ -2630,26 +2882,26 @@ fn version_key(v: &str) -> Option<[u32; 3]> {
     parts.try_into().ok()
 }
 
-fn release_file() -> String {
-    format!("commander-{}-{}{}", env::consts::OS, env::consts::ARCH, env::consts::EXE_SUFFIX)
+fn release_file(program: &str) -> String {
+    format!("{program}-{}-{}{}", env::consts::OS, env::consts::ARCH, env::consts::EXE_SUFFIX)
 }
 
 /// Put the new program in place of the running one.
-fn swap(new: &Path, program: &Path) -> std::io::Result<()> {
+fn swap(new: &Path, program: &Path, old: &Path) -> std::io::Result<()> {
     if cfg!(unix) {
         return fs::rename(new, program);
     }
     // Windows doesn't let us replace a running program, but it can be moved aside.
-    let old = old_program(program);
-    let _ = fs::remove_file(&old);
-    fs::rename(program, &old)?;
+    let _ = fs::remove_file(old);
+    fs::rename(program, old)?;
     fs::rename(new, program).inspect_err(|_| {
-        let _ = fs::rename(&old, program);
+        let _ = fs::rename(old, program);
     })
 }
 
-pub fn old_program(program: &Path) -> PathBuf {
-    program.with_file_name(format!("commander-old{}", env::consts::EXE_SUFFIX))
+/// Where an update on Windows puts the old program. `name` is "commander" or "commander-server".
+pub fn old_program(program: &Path, name: &str) -> PathBuf {
+    program.with_file_name(format!("{name}-old{}", env::consts::EXE_SUFFIX))
 }
 
 /// Start `program` in place of this process. Only returns if that fails.
@@ -2666,8 +2918,8 @@ fn become_program(program: &Path, args: Vec<String>) -> std::io::Error {
 }
 
 /// The newest release that is newer than `current` and has a program we can verify.
-fn newest_release(releases: &Value, current: &str) -> Option<Update> {
-    let file = release_file();
+fn newest_release(releases: &Value, current: &str, program: &str) -> Option<Update> {
+    let file = release_file(program);
     let from = format!("{GITHUB}/{REPO}/releases/download/");
     releases
         .as_array()?
@@ -2688,10 +2940,10 @@ fn newest_release(releases: &Value, current: &str) -> Option<Update> {
         .max_by_key(|u| version_key(&u.version))
 }
 
-fn find_update() -> Option<Update> {
+fn find_update(program: &str) -> Option<Update> {
     let url = format!("{GITHUB_API}/repos/{REPO}/releases?per_page=10");
     let out = curl(&["-f", "--max-time", "10", "-A", "commander"], &[url])?;
-    newest_release(&serde_json::from_slice(&out).ok()?, VERSION)
+    newest_release(&serde_json::from_slice(&out).ok()?, VERSION, program)
 }
 
 impl App {
@@ -2699,7 +2951,7 @@ impl App {
     fn update_info(&self) -> Res<Value> {
         let mut seen = self.update.lock().unwrap();
         if seen.as_ref().is_none_or(|(when, _)| when.elapsed() > Duration::from_secs(3600)) {
-            let found = find_update().map(|u| json!({"version": u.version, "notes": u.notes}));
+            let found = find_update(self.program).map(|u| json!({"version": u.version, "notes": u.notes}));
             *seen = Some((Instant::now(), json!(found)));
         }
         Ok(json!({"current": VERSION, "update": seen.as_ref().map(|s| &s.1)}))
@@ -2709,10 +2961,10 @@ impl App {
     fn install_update(self: &Arc<Self>) -> Res<Value> {
         self.no_job()?;
         let _one = self.update.lock().unwrap();
-        let Some(u) = find_update() else { return Err((502, "Couldn't find the update on GitHub. Try again later.".into())) };
+        let Some(u) = find_update(self.program) else { return Err((502, "Couldn't find the update on GitHub. Try again later.".into())) };
         let program = env::current_exe().map_err(fail("Can't find Commander's own file"))?;
-        let new = program.with_file_name(format!("commander-new{}", env::consts::EXE_SUFFIX));
-        let result = Self::download(&u, &new).and_then(|_| swap(&new, &program).map_err(fail("Can't replace Commander")));
+        let new = program.with_file_name(format!("{}-new{}", self.program, env::consts::EXE_SUFFIX));
+        let result = Self::download(&u, &new).and_then(|_| swap(&new, &program, &old_program(&program, self.program)).map_err(fail("Can't replace Commander")));
         if let Err(e) = result {
             let _ = fs::remove_file(&new);
             return Err(e);
@@ -2723,7 +2975,9 @@ impl App {
             // Wait for config saves and server restarts to finish. Arma servers are separate programs and keep running.
             let servers = app.servers.lock().unwrap();
             let _busy: Vec<_> = servers.iter().map(|p| p.lock.lock()).collect();
-            crate::desktop::remove();
+            if let Some(desktop) = DESKTOP.get() {
+                (desktop.remove)();
+            }
             let error = become_program(&program, env::args().skip(1).filter(|a| a != "--open" && a != "--restarted").collect());
             eprintln!("Can't restart Commander: {error}");
             std::process::exit(1);
@@ -2739,7 +2993,9 @@ impl App {
             thread::sleep(Duration::from_millis(300)); // let the page get its answer
             let servers = app.servers.lock().unwrap();
             let _busy: Vec<_> = servers.iter().map(|p| p.lock.lock()).collect();
-            crate::desktop::remove();
+            if let Some(desktop) = DESKTOP.get() {
+                (desktop.remove)();
+            }
             std::process::exit(0);
         });
         Ok(json!({"ok": true}))
@@ -2769,11 +3025,29 @@ impl App {
 
 // ---------- requests ----------
 
-/// Everything the window and the page can ask for: `url` like "state?server=ID", with a body to change something.
+/// Everything the window can ask for: `url` like "state?server=ID", with a body to change something.
+/// A server on another computer has an id like "COMPUTER@ID". Requests about a whole computer name it with "machine=COMPUTER".
 pub fn call(app: &Arc<App>, url: &str, body: Option<&Value>) -> Res<Value> {
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     let param = |name: &str| query.split('&').filter_map(|p| p.split_once('=')).find(|p| p.0 == name).map_or("", |p| p.1);
     let id = param("server");
+    let (machine, there) = if access::about_a_server(path) { id.split_once('@').unwrap_or(("", id)) } else { (param("machine"), "") };
+    if path == "move" {
+        let to = body.map_or("", |b| text(b, "machine"));
+        return app.move_to(app.get(id)?, app.machine(to)?);
+    }
+    if !machine.is_empty() {
+        let mut request = json!({"path": path, "server": there, "run": param("run"), "from": param("from")});
+        if let Some(body) = body {
+            request["body"] = body.clone();
+        }
+        let machine = app.machine(machine)?;
+        let answer = machine.ask(&request)?;
+        if body.is_some() {
+            machine.refresh(); // it may have changed the list
+        }
+        return Ok(answer);
+    }
     let panel = || if id == LAN { Err((403, "That only works on dedicated servers, not on a LAN game.".into())) } else { app.get(id) };
     // The few things that also work on a LAN game.
     let any = || match id {
@@ -2788,6 +3062,8 @@ pub fn call(app: &Arc<App>, url: &str, body: Option<&Value>) -> Res<Value> {
             "history" => any()?.history(),
             "search" => search(param("q"), param("page")),
             "lan" => app.lan_options(),
+            "machines" => app.list_machines(),
+            "helpers" => app.call_helpers(None),
             "state" => any()?.state(),
             "mods" => panel()?.list_mods(),
             "backups" => panel()?.list_backups(),
@@ -2806,6 +3082,9 @@ pub fn call(app: &Arc<App>, url: &str, body: Option<&Value>) -> Res<Value> {
         "servers" => app.put(body),
         "update" => app.install_update(),
         "quit" => app.quit(),
+        "machines" => app.change_machines(body),
+        "helpers" => app.call_helpers(Some(body)),
+        "move/file" => app.take_piece(body),
         "job/install" => app.install_server(body),
         "job/update" => app.update_server(&*panel()?),
         "job/cancel" => app.cancel_job(),
@@ -2826,6 +3105,53 @@ pub fn call(app: &Arc<App>, url: &str, body: Option<&Value>) -> Res<Value> {
         "kill" => panel()?.stop(true),
         "restart" => panel()?.restart(),
         _ => Err((404, "Not found".into())),
+    }
+}
+
+// ---------- starting ----------
+
+/// The folder where a program keeps its settings.
+pub fn settings_folder(program: &str) -> PathBuf {
+    env::var_os(if cfg!(windows) { "APPDATA" } else { "XDG_CONFIG_HOME" }).map_or_else(|| home().join(".config"), PathBuf::from).join(program)
+}
+
+/// Where people usually have an Arma server.
+pub fn usual_places() -> Vec<PathBuf> {
+    let mut places = vec![home().join("reforger-server"), home().join("arma-reforger-server")];
+    let steam = "steamapps/common/Arma Reforger Server";
+    match env::var_os("ProgramFiles(x86)") {
+        Some(programs) => places.push(Path::new(&programs).join("Steam").join(steam)),
+        None => places.push(home().join(".local/share/Steam").join(steam)),
+    }
+    places
+}
+
+/// What both programs do first. Says whether this start was only for one small thing, which is done then.
+pub fn small_start(args: &[String]) -> bool {
+    if args.iter().any(|a| a == "--version") {
+        println!("{VERSION}");
+        return true;
+    }
+    #[cfg(windows)]
+    if let [flag, pid] = args
+        && flag == "--ctrl-c"
+    {
+        std::process::exit(if pid.parse().is_ok_and(send_ctrl_c) { 0 } else { 1 });
+    }
+    // Whatever started us may ignore Ctrl+C, and servers would inherit that and never stop.
+    // SAFETY: a null handler with 0 only switches normal Ctrl+C handling back on.
+    #[cfg(windows)]
+    unsafe {
+        SetConsoleCtrlHandler(std::ptr::null(), 0);
+    }
+    false
+}
+
+/// "--port 9000". None if there is none, an error if it isn't a number.
+pub fn port_option(args: &[String]) -> Result<Option<u16>, ()> {
+    match args.iter().position(|a| a == "--port") {
+        None => Ok(None),
+        Some(i) => args.get(i + 1).and_then(|p| p.parse().ok()).map(Some).ok_or(()),
     }
 }
 
@@ -3057,13 +3383,13 @@ mod tests {
     #[test]
     fn picks_only_safe_newer_releases() {
         let release = |tag: &str, url: &str, digest: Value| {
-            let name = release_file();
+            let name = release_file("commander");
             json!({"tag_name": tag, "draft": false, "prerelease": false, "body": "Notes",
                 "assets": [{"name": name, "browser_download_url": url, "digest": digest}]})
         };
         let good = format!("{GITHUB}/{REPO}/releases/download/x");
         let sha = json!(format!("sha256:{}", "a".repeat(64)));
-        let pick = |list: Value| newest_release(&list, "1.9.0").map(|u| u.version);
+        let pick = |list: Value| newest_release(&list, "1.9.0", "commander").map(|u| u.version);
         assert_eq!(pick(json!([release("v1.9.1", &good, sha.clone()), release("v1.10.0", &good, sha.clone())])), Some("1.10.0".into()));
         assert_eq!(pick(json!([release("v1.9.0", &good, sha.clone()), release("v1.8.9", &good, sha.clone())])), None);
         assert_eq!(pick(json!([release("v2.0.0", "https://evil.example/x", sha.clone())])), None);
