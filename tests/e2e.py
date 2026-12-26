@@ -493,8 +493,9 @@ def cloud_servers():
     assert not job()["error"], job()
     there = f"?server={m}@{job()['server']}"
     status = lambda: call("state" + there)
-    seen = [(x["modId"][0], x["on"]) for x in call("mods" + there)["mods"]]
-    assert sorted(seen) == [("A", True), ("B", False), ("C", True)] and call("settings" + there)["password"] is True, seen
+    mod_list = lambda where: [(x["modId"], x["on"]) for x in call("mods" + where)["mods"]]
+    assert mod_list(there) == mod_list(server) and ("B" * 16, False) in mod_list(there), (mod_list(there), mod_list(server))
+    assert call("settings" + there)["password"] is True
     assert [x["name"] for x in call("presets" + there)["presets"] if x["name"] == "Evening"], call("presets" + there)
     assert [x["time"] for x in call("saves" + there)["saves"]] == [1795026385]
     assert status()["name"] == "Movable" and status()["port"] == 2001, status()

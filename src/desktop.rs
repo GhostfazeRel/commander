@@ -160,7 +160,7 @@ mod os {
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicPtr, AtomicU32};
+    use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW};
