@@ -1,7 +1,7 @@
 # Commander
 
-A small control panel for Arma Reforger dedicated servers, and for LAN games you host from the game, for Windows and Linux. It runs on the same machine as the
-server, in its own window. Closing the window leaves it running in the tray.
+A desktop app to control Arma Reforger dedicated servers, on your own PC or in the cloud, and LAN games you host from the game. For Windows and Linux.
+Closing the window leaves it running in the tray.
 
 - **Server:** start, stop, restart, force stop; players, uptime, memory. Servers keep running if Commander closes.
 - **Speed graphs:** server FPS, players and memory over time.
@@ -18,6 +18,8 @@ server, in its own window. Closing the window leaves it running in the tray.
 - **Admin:** list, kick, ban and unban players, also ones who already left. The player history shows who played, when and for how long.
 - **Install and update:** get the Arma server from Steam, and update it with one button.
 - **Several servers:** switch between them, also when they share one folder and only the config differs.
+- **Cloud servers:** control servers on a rented machine from your PC, and copy one from your PC to there, see [below](#cloud-servers).
+- **Helpers:** friends control your servers from their own Commander, with only the rights you give them, see [below](#helpers).
 - **LAN games (beta):** host from the game's own menu and the game shows up in Commander by itself, see [below](#lan-games-beta).
 - **Updates itself:** asks when a new version is out, checks its SHA-256, installs it and restarts. Servers keep running.
 
@@ -93,24 +95,68 @@ Open **Saves** in Commander. The game makes the saves itself, and deletes old on
 **Start from here** counts for that one start: later starts and restarts, also after a crash, load what the game would load on its own.
 Backups are in `commander-saves` in the server's profile folder.
 
-## Server on another machine
+## Cloud servers
 
-Run `commander --web` there, which serves Commander as a page instead of a window. Then connect from your own computer and
-open http://127.0.0.1:8791:
+Commander can control Arma servers on a machine that you rent, with the same buttons as at home. A small program called
+**commander-server** runs there. It has no window, starts with the machine, and never runs as root or administrator.
+You need a machine you can log in to (a VPS or a dedicated server). Rented game servers that only give you a web page don't work.
+
+**1. On the cloud machine**, paste one line. Linux (64-bit Intel or AMD, Ubuntu 22.04, Debian 12 or newer), over SSH:
 
 ```sh
-ssh -L 8791:127.0.0.1:8791 you@your-server
+curl -fsSL https://raw.githubusercontent.com/GhostfazeRel/commander/main/install-server.sh | sh
 ```
 
-Commander has no login of its own and only accepts connections from its own machine, so don't expose the port.
-Rented servers that only give you a web page are not supported.
+Windows, in PowerShell as administrator:
+
+```powershell
+irm https://raw.githubusercontent.com/GhostfazeRel/commander/main/install-server.ps1 | iex
+```
+
+**2. On your PC**, open **Servers > Add a cloud server** and paste the code that it shows. The code works once, for 10 minutes. For a new one, run `commander-server code`.
+
+**3. Ports.** Commander needs TCP 8792, players need UDP 2001. The installer opens 8792 in the machine's own firewall (ufw, firewalld or Windows); many
+providers have another firewall on their website, where you have to open both.
+
+Then press **Install a new server** there, **Add a server** if it already has one, or **Move** next to a server on your PC. Moving copies its settings, passwords, mod
+list, turned-off mods, presets and save games. The Arma server and the mods are downloaded on the cloud machine. The server on your PC stays as it is.
+
+On Linux, when you install as root, commander-server gets its own user called `commander`. To use an Arma server that another user already has there, name that user:
+`curl -fsSL https://raw.githubusercontent.com/GhostfazeRel/commander/main/install-server.sh | sh -s -- NAME`.
+
+When a new version is out, press **Update commander-server** in **Servers**. Arma servers keep running.
+
+To remove it from Linux: `systemctl disable --now commander-server`, then delete `/etc/systemd/system/commander-server.service`, `/usr/local/bin/commander-server` and
+`~/.local/share/commander-server` of its user. On Windows: delete the task `commander-server` in the Task Scheduler and `%LOCALAPPDATA%\Programs\commander-server`.
+
+**Used `commander --web` before?** That page is gone since 1.1.0. Install commander-server as above, as the same user; it takes over your server list and automation.
+
+## Helpers
+
+Let friends help with your servers without giving them your passwords. Open **Servers > Helpers > Invite a helper**, pick the servers and what they may do
+(start and stop, players, mods, settings, save games, logs), and send them the code. They install Commander and paste it under **Servers > Add a cloud server**.
+You see who is connected and who did what, and **Remove** locks someone out at once.
+
+It works for cloud servers, and for servers on your own PC: turn on **Share servers on this computer** there. It is off by default. Your PC has to be on, and TCP port 8792
+has to be forwarded to it in your router. Helpers can't be invited to LAN games.
+
+Folders, start options, installing, updating, automation, the Discord link and other helpers always stay yours. A helper with the right to change mods can add any mod from the
+Workshop, and mods are programs that run on your server, so give that right only to people you trust.
+
+## How the connection is protected
+
+- Everything is encrypted with TLS 1.3. The code contains the fingerprint of the other computer, so your Commander only ever talks to that one, whoever controls the network between.
+- Every PC gets its own key. The other side keeps only a hash of it, and checks the rights for every single request.
+- Codes work once and run out. Wrong keys, floods and half-open connections are cut off.
+- Someone who gets into your PC's user account can use its keys, like they could use your SSH keys. Then log in to the cloud machine, run `commander-server code`, connect again and remove the old PC under **Helpers**.
+- To find out its own address for a code, Commander asks `https://api.ipify.org` when the computer is behind a router.
 
 ## Good to know
 
 - Changes apply after a server restart.
 - "Turn on admin controls" adds an `rcon` block to the config with a random password, reachable from that machine only.
-- Server passwords are never sent to the page (only the LAN game line shows its own password), but config backups (`<config>.bak-panel-<date>`) contain them, like the config itself.
-- Your server list, with the Discord links, is in `~/.config/commander/servers.json`, on Windows in `%APPDATA%\commander\servers.json`. The LAN game password is in `lan-password.txt` next to it. Turned-off mods and presets are kept in `panel-mods-off*.json` and `panel-presets*.json` next to the config.
+- Server passwords are never shown or sent to helpers (only the LAN game line shows its own password), but config backups (`<config>.bak-panel-<date>`) contain them, like the config itself.
+- Your server list, with the Discord links, is in `~/.config/commander/servers.json`, on Windows in `%APPDATA%\commander\servers.json`. The LAN game password is in `lan-password.txt` next to it, and the keys for cloud servers and helpers are in `machines.json`, `access.json` and `identity.json`: don't share those. commander-server uses a `commander-server` folder in the same place. Turned-off mods and presets are kept in `panel-mods-off*.json` and `panel-presets*.json` next to the config.
 - Another port: `commander --port 9000`.
 
 Tests: `cargo test` and `python3 tests/e2e.py`. Neither starts an Arma server.

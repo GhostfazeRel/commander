@@ -12,8 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-22.04, file: commander-linux-x86_64, built: commander } # an old system, so the program runs on newer ones too
-          - { os: windows-latest, file: commander-windows-x86_64.exe, built: commander.exe }
+          - { os: ubuntu-22.04, platform: linux-x86_64, exe: "" } # an old system, so the program runs on newer ones too
+          - { os: windows-latest, platform: windows-x86_64, exe: .exe }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -22,12 +22,15 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup update stable --no-self-update && rustup default stable
       - run: cargo test --locked
-      - run: $(command -v python3 || command -v python) tests/e2e.py
-      - run: cargo build --release --locked && cp target/release/${{ matrix.built }} ${{ matrix.file }}
+      - run: $(command -v python3 || command -v python) tests/e2e.py --install
+      - run: |
+          cargo build --release --locked
+          mkdir out
+          for name in commander commander-server; do cp "target/release/$name${{ matrix.exe }}" "out/$name-${{ matrix.platform }}${{ matrix.exe }}"; done
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.file }}
-          path: ${{ matrix.file }}
+          name: ${{ matrix.platform }}
+          path: out
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: test
@@ -42,8 +45,11 @@ jobs:
           merge-multiple: true
           path: dist
       - run: |
-          chmod +x dist/commander-linux-x86_64
-          [ "v$(dist/commander-linux-x86_64 --version)" = "$GITHUB_REF_NAME" ]
+          for name in commander commander-server; do
+            chmod +x "dist/$name-linux-x86_64"
+            [ "v$("dist/$name-linux-x86_64" --version)" = "$GITHUB_REF_NAME" ]
+            [ -f "dist/$name-windows-x86_64.exe" ]
+          done
           git log -1 --format=%b > notes.txt
           gh release create "$GITHUB_REF_NAME" dist/* --title "Commander ${GITHUB_REF_NAME#v}" --notes-file notes.txt
         env:
@@ -59,6 +65,14 @@ jobs:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
         run: sh < install.sh && [ "v$(~/.local/bin/commander --version)" = "$GITHUB_REF_NAME" ]
+      - if: runner.os == 'Linux'
+        run: sh < install-server.sh | grep CMDR- && [ "v$(commander-server --version)" = "$GITHUB_REF_NAME" ] && systemctl is-active commander-server
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          Get-Content -Raw install-server.ps1 | Invoke-Expression
+          $v = & "$env:LOCALAPPDATA\Programs\commander-server\commander-server.exe" --version | Out-String
+          if ("v$($v.Trim())" -ne $env:GITHUB_REF_NAME) { throw "Wrong version: $v" }
       - if: runner.os == 'Windows'
         shell: powershell
         run: |

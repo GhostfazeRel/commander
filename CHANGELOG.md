@@ -2,6 +2,17 @@
 
 `+` added, `=` changed, `-` removed
 
+## 1.1.0
+
+```diff
++ Cloud servers: the new program commander-server runs on a rented machine, and you control its Arma servers from Commander on your PC with the same buttons
++ Helpers: invite friends with a code, pick their servers and rights, see who did what, remove them at once. Also for servers on your own PC
++ Move to the cloud: copies a server with its settings, passwords, mods, presets and save games to your cloud machine. The one on your PC stays
++ commander-server is updated from Commander, and Arma servers keep running
+= The Servers screen shows each computer with its servers
+- The browser page (commander --web). commander-server replaces it and takes over its server list and automation
+```
+
 ## 1.0.1
 
 ```diff

@@ -446,7 +446,7 @@ impl Window {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         ui.add_space((ui.available_height() - 38.0).max(0.0) / 2.0);
-                        let name = if text(&self.state, "name").is_empty() { "Commander" } else { text(&self.state, "name") };
+                        let name = [text(&self.state, "name"), text(self.listed(), "name"), "Commander"].into_iter().find(|n| !n.is_empty()).unwrap_or_default();
                         ui.add(Label::new(RichText::new(name.to_uppercase()).font(bold(13.0)).extra_letter_spacing(3.6)).truncate());
                         let sub = self.subtitle();
                         ui.add(Label::new(RichText::new(&sub).size(12.0).color(if self.trouble.is_empty() { DIM } else { BAD })).truncate()).on_hover_text(sub);

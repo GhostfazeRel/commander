@@ -280,7 +280,7 @@ fn row(ui: &mut Ui, w: &mut Window, s: &mut State, server: &Value, machine: &str
     let (id, lan) = (text(server, "id").to_string(), text(server, "id") == "lan");
     let name = if text(server, "name").is_empty() { "Config can't be read" } else { text(server, "name") };
     let running = server["running"] == true;
-    let mine = machine.is_empty() || server["owner"] == true && server["away"] != true;
+    let mine = machine.is_empty() || server["owner"] == true && s.machines.iter().any(|m| m["id"] == machine && m["trouble"].is_null());
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
     ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, LINE));
     ui.scope_builder(UiBuilder::new().id_salt(&id).max_rect(rect).layout(Layout::right_to_left(Align::Center)), |ui| {
@@ -742,6 +742,7 @@ mod tests {
         until(&mut h, |w| w.screens.servers.machines[0]["trouble"].is_string());
         h.run_steps(20);
         h.get_by_label("Try again");
+        assert_eq!(h.query_all_by_label("Edit").count(), 1, "nothing to edit while it is away");
         shot(&mut h, "cloud-away-servers");
         h.get_by_label("Address").click();
         h.run_steps(20);

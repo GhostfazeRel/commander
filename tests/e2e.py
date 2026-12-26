@@ -7,7 +7,10 @@ import urllib.error, urllib.request
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WINDOWS = os.name == "nt"
 EXE = ".exe" if WINDOWS else ""
-PORT, HUB = 8798, 8797
+PORT, HUB, GREGS_PORT, CLOUD_PORT = 8798, 8797, 8795, 8796
+# With --install, commander-server is installed with its real installer, as root and with its own user on Linux.
+# Only for machines that are thrown away afterwards, like GitHub's.
+INSTALL = "--install" in sys.argv
 # With -logStats it writes one line of figures, in a run older than the ones the tests make.
 STAND_IN = r"""fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -30,14 +33,17 @@ def build(version):
     env = dict(os.environ, COMMANDER_TEST_VERSION=version, COMMANDER_TEST_GITHUB=f"http://127.0.0.1:{HUB}",
                COMMANDER_TEST_DOCUMENTS=str(DOCUMENTS))
     subprocess.run(["cargo", "build", "--release", "--target-dir", ROOT / "target/e2e"], cwd=ROOT, env=env, check=True)
-    out = tmp / f"built-{version}{EXE}"
-    shutil.copy(ROOT / f"target/e2e/release/commander{EXE}", out)
-    return out
+    for name in ("commander", "commander-server"):
+        shutil.copy(ROOT / f"target/e2e/release/{name}{EXE}", built(name, version))
 
 
-def call(path, body=None, fails=None):
-    headers = {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{PORT}"} if body is not None else {}
-    req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/{path}", None if body is None else json.dumps(body).encode(), headers)
+def built(name, version):
+    return tmp / f"built-{version}-{name}{EXE}"
+
+
+def call(path, body=None, fails=None, port=PORT):
+    headers = {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"} if body is not None else {}
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/api/{path}", None if body is None else json.dumps(body).encode(), headers)
     try:
         answer = json.load(urllib.request.urlopen(req, timeout=70))
     except urllib.error.HTTPError as e:
@@ -60,9 +66,10 @@ def until(what, check, seconds=15):
     raise AssertionError("timed out: " + what)
 
 
-new = build("9.9.9")
+build("9.9.9")
+build("0.0.1")
 program = tmp / f"commander{EXE}"
-shutil.copy(build("0.0.1"), program)
+shutil.copy(built("commander", "0.0.1"), program)
 damaged = True
 posts = []  # what Discord got
 
@@ -72,16 +79,19 @@ class Hub(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        data = new.read_bytes()
+        program = "commander-server" if "commander-server-" in self.path else "commander"
+        data = b"127.0.0.1" if self.path == "/" else built(program, "9.9.9").read_bytes()
         if self.path.startswith("/client/installer/"):
             data = (tmp / self.path.rsplit("/", 1)[1]).read_bytes()
         if "/repos/" in self.path:
             arch = {"AMD64": "x86_64", "arm64": "aarch64"}.get(platform.machine(), platform.machine())
-            name = f"commander-{'windows' if WINDOWS else 'linux'}-{arch}{EXE}"
-            digest = "sha256:" + ("0" * 64 if damaged else hashlib.sha256(data).hexdigest())
-            url = f"http://127.0.0.1:{HUB}/GhostfazeRel/commander/releases/download/v9.9.9/{name}"
-            release = {"tag_name": "v9.9.9", "draft": False, "prerelease": False, "body": "Notes"}
-            data = json.dumps([release | {"assets": [{"name": name, "digest": digest, "browser_download_url": url}]}]).encode()
+            assets = []
+            for program in ("commander", "commander-server"):
+                name = f"{program}-{'windows' if WINDOWS else 'linux'}-{arch}{EXE}"
+                digest = "sha256:" + ("0" * 64 if damaged else hashlib.sha256(built(program, "9.9.9").read_bytes()).hexdigest())
+                url = f"http://127.0.0.1:{HUB}/GhostfazeRel/commander/releases/download/v9.9.9/{name}"
+                assets.append({"name": name, "digest": digest, "browser_download_url": url})
+            data = json.dumps([{"tag_name": "v9.9.9", "draft": False, "prerelease": False, "body": "Notes", "assets": assets}]).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -349,23 +359,19 @@ def automation():
 
 
 def app_mode():
-    """Without --web the port only takes "show the window". No display and no D-Bus, so nothing shows up on this desktop."""
-    quiet = {k: v for k, v in home.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET")}
-    quiet["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(tmp / "no bus")
+    """The port only takes "show the window". (Builds for this test also answer /api there.)"""
     app = subprocess.Popen([program, "--port", str(PORT), "--background"], env=quiet, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        # What the 0.5.0 page asks after "Update": the version lets it reload onto "/".
         until("app starts", lambda: call("update")["current"] == "0.0.1")
-        for path, body in {"servers": None, "state": None, "start": {}, "quit": {}, "update": {}}.items():
-            call(path, body, fails="now an app with its own window")
         url = f"http://127.0.0.1:{PORT}/"
         assert urllib.request.urlopen(url).read().startswith(b"Commander is now an app")
-        for headers in ({}, {"Origin": "https://evil.example", "Content-Type": "application/json"}):
-            try:
-                urllib.request.urlopen(urllib.request.Request(url + "show", b"{}", headers))
-                raise AssertionError("a website must not reach the app")
-            except urllib.error.HTTPError as e:
-                assert e.code == 403, e.code
+        for path in ("show", "api/quit"):
+            for headers in ({}, {"Origin": "https://evil.example", "Content-Type": "application/json"}):
+                try:
+                    urllib.request.urlopen(urllib.request.Request(url + path, b"{}", headers))
+                    raise AssertionError("a website must not reach the app")
+                except urllib.error.HTTPError as e:
+                    assert e.code == 403, e.code
         again = subprocess.run([program, "--port", str(PORT)], env=quiet, capture_output=True, timeout=30)
         assert again.returncode == 0 and app.poll() is None, (again, app.poll())
         time.sleep(1)
@@ -374,8 +380,183 @@ def app_mode():
         app.kill(); app.wait()
     if not WINDOWS:  # Windows shows a message box, which waits for a click
         alone = subprocess.run([program, "--port", str(PORT)], env=quiet, capture_output=True, text=True, timeout=30)
-        assert alone.returncode == 1 and "--web" in alone.stderr, alone
+        assert alone.returncode == 1 and "#cloud-servers" in alone.stderr, alone
+    # Someone who still uses the page is told what replaces it. What the page of 1.0.1 asks after "Update" lets it reload onto "/".
+    old = subprocess.Popen([program, "--web", "--port", str(PORT), "--restarted"], env=quiet, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        until("--web still answers", lambda: call("update")["current"] == "0.0.1")
+        for path, body in {"servers": None, "state": None, "start": {}, "quit": {}, "update": {}}.items():
+            call(path, body, fails="commander-server replaces it")
+        assert b"install-server" in urllib.request.urlopen(url).read()
+    finally:
+        old.kill(); old.wait()
     print("ok: app without a display", flush=True)
+
+
+class Cloud:
+    """A machine with commander-server, reached through the same connection as over the internet."""
+
+    def __init__(self):
+        self.dir = tmp / "cloud"
+        self.home = self.dir / "home"
+        self.home.mkdir(parents=True)
+        self.env = dict(quiet, HOME=str(self.home), USERPROFILE=str(self.home), XDG_CONFIG_HOME=str(self.home), APPDATA=str(self.home))
+        self.program = self.dir / f"commander-server{EXE}"
+        self.process = None
+        first = built("commander-server", "0.0.1")
+        if not INSTALL:
+            shutil.copy(first, self.program)
+            self.process = subprocess.Popen([self.program, "--port", str(CLOUD_PORT)], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            until("commander-server listens", lambda: socket.create_connection(("127.0.0.1", CLOUD_PORT), 1).close() is None)
+        elif WINDOWS:
+            self.program = pathlib.Path(os.environ["LOCALAPPDATA"], "Programs/commander-server/commander-server.exe")
+            out = subprocess.run(["powershell", "-ExecutionPolicy", "Bypass", "-File", ROOT / "install-server.ps1"], env=dict(os.environ, COMMANDER_SERVER_FILE=str(first)), capture_output=True, text=True)
+            assert out.returncode == 0 and "CMDR-" in out.stdout, out
+        else:
+            shutil.copy(first, "/tmp/commander-server-test")  # our own folder is closed to other users
+            with open(ROOT / "install-server.sh") as script:  # the way "curl | sh" gives it
+                out = subprocess.run(["sudo", "env", "COMMANDER_SERVER_FILE=/tmp/commander-server-test", "sh"], stdin=script, capture_output=True, text=True)
+            assert out.returncode == 0 and "CMDR-" in out.stdout, out
+            who = subprocess.run(["ps", "-o", "user=", "-C", "commander-server"], capture_output=True, text=True).stdout.split()
+            assert who == ["commander"], f"must not run as root: {who}"
+
+    def code(self):
+        if INSTALL and not WINDOWS:
+            command, env = ["sudo", "commander-server"], None
+        else:
+            command, env = [self.program], None if INSTALL else self.env
+        out = subprocess.run([*command, "code", "--address", "127.0.0.1"], env=env, capture_output=True, text=True)
+        assert out.returncode == 0 and "isn't running" not in out.stdout, out
+        return next(line for line in out.stdout.splitlines() if line.startswith("CMDR-"))
+
+    def restart(self):
+        """The machine's own way to restart it. Arma servers have to survive that too."""
+        if INSTALL and WINDOWS:
+            subprocess.run(["taskkill", "/F", "/IM", "commander-server.exe"], check=True, capture_output=True)
+            subprocess.run(["schtasks", "/Run", "/TN", "commander-server"], check=True, capture_output=True)
+        elif INSTALL:
+            subprocess.run(["sudo", "systemctl", "restart", "commander-server"], check=True)
+
+    def end(self):
+        if INSTALL and WINDOWS:
+            subprocess.run(["schtasks", "/Delete", "/F", "/TN", "commander-server"], capture_output=True)
+            subprocess.run(["taskkill", "/F", "/IM", "commander-server.exe"], capture_output=True)
+        elif INSTALL:
+            subprocess.run(["sudo", "systemctl", "disable", "--now", "commander-server"], capture_output=True)
+        elif self.process and WINDOWS:  # after an update it is another process
+            subprocess.run(["powershell", "-c", f"Get-Process commander-server | Where-Object Path -eq '{self.program}' | Stop-Process -Force"], capture_output=True)
+        elif self.process:
+            self.process.kill()
+
+
+def cloud_servers():
+    """Everything between Commander, commander-server and a helper's Commander. The app is up to date, commander-server isn't."""
+    global cloud, there
+    cloud = Cloud()
+    # A server with everything that has to come along.
+    scenario = "{59AD59368755F41A}Missions/21_GM_Eden.conf"
+    config.write_text(json.dumps({"bindAddress": "192.168.1.5", "bindPort": 2050, "publicAddress": "198.51.100.1",
+                                  "game": {"name": "Movable", "password": "hunter22", "scenarioId": scenario, "mods": mods}}))
+    save = folder / "profile/profile/.save/game/59AD59368755F41A-21-GM-Eden/playthrough000/savepoint007"
+    save.mkdir(parents=True)
+    (save / "world.blob").write_bytes(os.urandom(1_300_000))  # several pieces
+    (save / "empty.blob").write_bytes(b"")
+    (save / "meta-info.json").write_text(json.dumps({"m_Id": "af3289fd-6aa5-4cb4-8fbd-3d56aa28b801", "m_iSavedAtUnix": 1795026385, "m_sMissionResource": scenario}))
+    rev = lambda: call("mods" + server)["rev"]
+    call("presets" + server, {"rev": rev(), "action": "save", "name": "Evening"})
+    call("mods" + server, {"rev": rev(), "changes": [{"modId": "B" * 16, "on": False}]})
+    before = config.read_bytes()
+
+    code = cloud.code()
+    call("machines", {"action": "pair", "code": "CMDR-hello"}, fails="not a whole code")
+    m = call("machines", {"action": "pair", "code": code})["id"]
+    call("machines", {"action": "pair", "code": code}, fails="code")
+    machine = lambda: next(x for x in call("machines")["machines"] if x["id"] == m)
+    until("commander-server is connected", lambda: machine()["owner"] and machine()["version"] == "0.0.1" and machine()["program"] == "commander-server")
+    job = lambda: call(f"job?machine={m}")
+    print("ok: paired with a code", flush=True)
+
+    call("start" + server, {})
+    until("the server at home runs", lambda: state()["running"])
+    call("move" + server, {"machine": m}, fails="Stop the server first")
+    call("stop" + server, {})
+    until("the server at home stopped", lambda: not state()["running"])
+    call("move" + server, {"machine": m})
+    until("the server is copied", lambda: not call("machines")["moving"]["running"], 30)
+    assert not call("machines")["moving"].get("error"), call("machines")
+    until("the cloud machine installed it", lambda: not job()["running"] and (job()["server"] or job()["error"]), 120)
+    assert not job()["error"], job()
+    there = f"?server={m}@{job()['server']}"
+    status = lambda: call("state" + there)
+    seen = [(x["modId"][0], x["on"]) for x in call("mods" + there)["mods"]]
+    assert sorted(seen) == [("A", True), ("B", False), ("C", True)] and call("settings" + there)["password"] is True, seen
+    assert [x["name"] for x in call("presets" + there)["presets"] if x["name"] == "Evening"], call("presets" + there)
+    assert [x["time"] for x in call("saves" + there)["saves"]] == [1795026385]
+    assert status()["name"] == "Movable" and status()["port"] == 2001, status()
+    assert config.read_bytes() == before and (save / "world.blob").exists(), "the server at home stays as it is"
+    if not INSTALL:
+        copy = next(cloud.home.rglob("world.blob"))
+        assert copy.read_bytes() == (save / "world.blob").read_bytes() and copy.with_name("empty.blob").exists()
+    print("ok: moved to the cloud", flush=True)
+
+    call("start" + there, {})
+    until("the cloud server runs", lambda: status()["running"])
+    assert not state()["running"], "only the one in the cloud"
+    until("its graphs arrive", lambda: [p[1:] for p in call("stats" + there)["points"]] == [[60.0, 2, 0]])
+    call("job/update" + there, {}, fails="Stop the server first")
+    call("mods" + there, {"rev": call("mods" + there)["rev"], "changes": [{"modId": "B" * 16, "on": True}]})
+    assert all(x["on"] for x in call("mods" + there)["mods"])
+
+    # A helper with their own Commander.
+    (tmp / "greg").mkdir()
+    theirs = dict(quiet, HOME=str(tmp / "greg"), USERPROFILE=str(tmp / "greg"), XDG_CONFIG_HOME=str(tmp / "greg"), APPDATA=str(tmp / "greg"))
+    greg = subprocess.Popen([built("commander", "9.9.9"), "--port", str(GREGS_PORT), "--background"], env=theirs, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    his = lambda path, body=None, **kw: call(path, body, port=GREGS_PORT, **kw)
+    try:
+        invite = {"action": "invite", "name": "Greg", "address": "127.0.0.1", "servers": [there.split("@")[1]], "rights": ["see", "power"]}
+        code = call(f"helpers?machine={m}", invite)["code"]
+        until("the helper's Commander starts", lambda: his("servers") == [])
+        g = his("machines", {"action": "pair", "code": code})["id"]
+        until("the helper sees the server", lambda: [s["name"] for s in his("servers")] == ["Movable"])
+        shared = f"?server={g}@{there.split('@')[1]}"
+        assert "hunter22" not in json.dumps([his(p + shared) for p in ("state", "stats")]) and str(folder) not in json.dumps(his("servers"))
+        for path, body in {"mods": None, "settings": None, "saves": None, "auto": None, "admin": {"action": "players"}, "job/update": {}}.items():
+            his(path + shared, body, fails="owner")
+        for path, body in {"helpers": None, "job": None, "servers": {"dir": "/"}, "update": {}, "job/install": {"dir": "/tmp/x", "name": "x"}}.items():
+            his(f"{path}?machine={g}", body, fails="owner")
+        his("stop" + shared, {})
+        until("the helper stopped the server", lambda: not status()["running"])
+        his("start" + shared, {})
+        until("the helper started the server", lambda: status()["running"])
+        helpers = call(f"helpers?machine={m}")
+        did = [a["what"] for a in helpers["activity"] if a["who"] == "Greg"]
+        assert len(did) >= 3, did
+        call(f"helpers?machine={m}", {"action": "remove", "id": next(h["id"] for h in helpers["helpers"] if h["name"] == "Greg")})
+        his("stop" + shared, {}, fails="")
+        time.sleep(1)
+        assert status()["running"], "a removed helper can't do anything"
+        print("ok: helper", flush=True)
+    finally:
+        greg.kill(); greg.wait()
+
+    time.sleep(2)
+    up = status()["uptime"]
+    assert up >= 2
+    call(f"update?machine={m}", {})
+    until("commander-server updated itself", lambda: machine()["version"] == "9.9.9" and not machine()["trouble"], 40)
+    assert status()["running"] and status()["uptime"] > up, "an update must not stop the Arma server"
+    if INSTALL:
+        time.sleep(3)
+        cloud.restart()
+        until("commander-server comes back", lambda: call("machines", {"action": "retry", "id": m}) and not machine()["trouble"], 40)
+        assert status()["running"] and status()["uptime"] > up, "a restart must not stop the Arma server"
+    call("stop" + there, {})
+    until("the cloud server stopped", lambda: not status()["running"])
+    call("machines", {"action": "forget", "id": m})
+    assert call("machines")["machines"] == [] and len(call("servers")) == 1
+    there = ""
+    config.write_bytes(original)
+    print("ok: cloud servers", flush=True)
 
 
 folder = tmp / "my server"
@@ -389,10 +570,13 @@ config.write_bytes(original)
 
 home = dict(os.environ, HOME=str(tmp / "home"), USERPROFILE=str(tmp / "home"), XDG_CONFIG_HOME=str(tmp / "home"), APPDATA=str(tmp / "home"))
 (tmp / "home").mkdir()
+# No display and no D-Bus, so nothing shows up on this desktop.
+quiet = {k: v for k, v in home.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET")}
+quiet["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(tmp / "no bus")
 app_mode()
-# --web: the page. --restarted: don't open a browser
-subprocess.Popen([program, "--web", "--port", str(PORT), "--restarted"], env=home, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-server = ""
+subprocess.Popen([program, "--background", "--port", str(PORT)], env=quiet, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+server = there = ""
+cloud = None
 try:
     until("starts with an empty list", lambda: call("servers") == [])
     call("servers", {"dir": str(tmp)}, fails="There is no ArmaReforgerServer")
@@ -475,14 +659,17 @@ try:
     call("kill" + server, {})
     until("server force stopped", lambda: not state()["running"])
     call("stop" + server, {}, fails="not running")
+    cloud_servers()
     leftovers = [f.name for f in tmp.glob("commander-*")]
     assert leftovers in ([], ["commander-old.exe"]), leftovers
     print("all good")
 finally:
-    for path in ("kill" + server, "quit"):
+    for path in (*(["kill" + there] if there else []), "kill" + server, "quit"):
         try:
             call(path, {})
         except Exception:
             pass
+    if cloud:
+        cloud.end()
     time.sleep(1.5)
     shutil.rmtree(tmp, ignore_errors=True)
