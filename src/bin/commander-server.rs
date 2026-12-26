@@ -29,9 +29,21 @@ fn is_root() -> bool {
     // SAFETY: takes nothing and always works.
     unsafe { geteuid() == 0 }
 }
+/// New files, also those of the Arma servers, are for this user only: they hold passwords and players' addresses.
+#[cfg(unix)]
+fn keep_private() {
+    unsafe extern "C" {
+        fn umask(mask: u32) -> u32;
+    }
+    // SAFETY: takes a number and always works.
+    unsafe { umask(0o077) };
+}
+#[cfg(windows)]
+fn keep_private() {} // the installer protects the folder
+
 #[cfg(windows)]
 fn is_root() -> bool {
-    false // the installer starts it without administrator rights
+    false // the installer starts it with a system account that has few rights
 }
 
 fn code(args: &[String]) {
@@ -70,6 +82,7 @@ fn main() {
         eprintln!("{HELP}");
         process::exit(2);
     };
+    keep_private();
     let folder = settings_folder(NAME);
     let list = folder.join("servers.json");
     // Someone who used `commander --web` on this machine keeps their servers and automation.

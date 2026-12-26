@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs commander-server on a Linux machine, so that Commander on your own PC can control Arma servers there.
-# It starts with the machine, runs as a normal user and never as root. Run this again to update it.
-# To run it as a certain user, for example the one who has an Arma server already: ... | sh -s -- NAME
+# It starts with the machine and never runs as root, but as its own user, "commander". Run this again to update it.
+# To use an Arma server that another user already has, name that user: ... | sh -s -- NAME
 set -e
 main() { # so that a download that stops halfway runs nothing
 [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || { echo "This needs 64-bit Linux on an Intel or AMD processor, like the Arma server itself."; exit 1; }
@@ -9,13 +9,12 @@ command -v curl >/dev/null || { echo "Please install curl first."; exit 1; }
 command -v systemctl >/dev/null || { echo "This needs a system with systemd, like Debian, Ubuntu, Fedora or Arch."; exit 1; }
 if [ "$(id -u)" = 0 ]; then
     root=""
-    user="${1:-commander}"
 elif command -v sudo >/dev/null; then
     root=sudo
-    user="${1:-$(id -un)}"
 else
     echo "Please run this as root, or install sudo first."; exit 1
 fi
+user="${1:-commander}"
 case "$user" in
     root) echo "commander-server doesn't run as root. Name another user: sh -s -- NAME"; exit 1 ;;
     -* | *[!A-Za-z0-9._-]*) echo "That is not a user name: $user"; exit 1 ;;
@@ -50,11 +49,12 @@ as mkdir -p "$dir"
 as sh -c 'cat > "$1.new" && chmod 755 "$1.new" && mv -f "$1.new" "$1"' sh "$dir/commander-server" < "$2"
 
 # A short command for people, which works for root and for others with sudo.
+# setsid: the program belongs to that user, so it must not get root's terminal.
 cat > /usr/local/bin/commander-server <<C
 #!/bin/sh
 [ "\$(id -un)" = "$user" ] && exec env -u XDG_CONFIG_HOME "$dir/commander-server" "\$@"
-[ "\$(id -u)" = 0 ] && exec runuser -u "$user" -- env -u XDG_CONFIG_HOME HOME="$home" "$dir/commander-server" "\$@"
-exec sudo -u "$user" -H "$dir/commander-server" "\$@"
+[ "\$(id -u)" = 0 ] && exec runuser -u "$user" -- setsid -w env -u XDG_CONFIG_HOME HOME="$home" "$dir/commander-server" "\$@"
+exec sudo -u "$user" -H setsid -w "$dir/commander-server" "\$@"
 C
 chmod 755 /usr/local/bin/commander-server
 

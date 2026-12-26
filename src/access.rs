@@ -18,7 +18,7 @@ pub const RIGHTS: [(&str, &str, &str); 7] = [
     ("power", "Start and stop", "Start, stop, restart, force stop"),
     ("players", "Players", "Kick, ban, unban, player history"),
     ("mods", "Mods", "Add, delete, update, turn on and off, presets, undo"),
-    ("settings", "Settings", "Name, scenario, limits, and setting new passwords"),
+    ("settings", "Settings", "Name, scenario, limits, and setting new passwords, also the one for admins in the game"),
     ("saves", "Save games", "Back up, put back, start from a save"),
     ("logs", "Logs", "Full log and problems. Logs can show players' IP addresses"),
 ];
@@ -348,11 +348,17 @@ impl App {
                 })
             }
             // Also takes back an invitation that nobody used yet.
-            "remove" => self.access.change(|data| {
-                entries(data, "keys").retain(|k| k["id"] != id);
-                entries(data, "invites").retain(|k| k["id"] != id);
-                Ok(json!({"ok": true}))
-            }),
+            "remove" => {
+                let without = |data: &mut Value| {
+                    entries(data, "keys").retain(|k| k["id"] != id);
+                    entries(data, "invites").retain(|k| k["id"] != id);
+                };
+                without(&mut self.access.data.lock().unwrap()); // at once, even if the disk is full
+                self.access.change(|data| {
+                    without(data);
+                    Ok(json!({"ok": true}))
+                }).map_err(|(code, e)| (code, format!("Locked out for now, but this could not be saved, so it ends when the program restarts. {e}")))
+            }
             "address" => Ok(json!({"address": find_address()})),
             "share" if self.is_server() => bad("commander-server always listens."),
             "share" => self.share(body["on"] == true, body["port"].as_u64()),
@@ -430,6 +436,7 @@ pub fn remote_call(app: &Arc<App>, who: &Value, request: &Value) -> Res<Value> {
             // A backup holds the whole config, so it can change more than mods.
             ("restore", _) => panel.helper_may_restore(text(body, "name"), may(who, "settings"))?,
             ("saves", "delete") => return no(),
+            ("saves", "backup" | "restore") => panel.helper_may_back_up()?, // restoring makes one too
             _ => {}
         }
     }

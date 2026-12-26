@@ -409,9 +409,11 @@ class Cloud:
             self.process = subprocess.Popen([self.program, "--port", str(CLOUD_PORT)], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             until("commander-server listens", lambda: socket.create_connection(("127.0.0.1", CLOUD_PORT), 1).close() is None)
         elif WINDOWS:
-            self.program = pathlib.Path(os.environ["LOCALAPPDATA"], "Programs/commander-server/commander-server.exe")
+            self.program = pathlib.Path(os.environ["ProgramFiles"], "commander-server/commander-server.cmd")
             out = subprocess.run(["powershell", "-ExecutionPolicy", "Bypass", "-File", ROOT / "install-server.ps1"], env=dict(os.environ, COMMANDER_SERVER_FILE=str(first)), capture_output=True, text=True)
             assert out.returncode == 0 and "CMDR-" in out.stdout, out
+            who = subprocess.run(["powershell", "-c", "(Get-Process commander-server -IncludeUserName).UserName"], capture_output=True, text=True).stdout.strip()
+            assert who.upper().endswith("LOCAL SERVICE"), f"must not run as administrator: {who}"
         else:
             shutil.copy(first, "/tmp/commander-server-test")  # our own folder is closed to other users
             with open(ROOT / "install-server.sh") as script:  # the way "curl | sh" gives it
@@ -471,7 +473,10 @@ def cloud_servers():
     call("machines", {"action": "pair", "code": "CMDR-hello"}, fails="not a whole code")
     m = call("machines", {"action": "pair", "code": code})["id"]
     call("machines", {"action": "pair", "code": code}, fails="code")
-    machine = lambda: next(x for x in call("machines")["machines"] if x["id"] == m)
+    def machine():
+        call("servers")  # this is what asks the other computers, like the window does
+        return next(x for x in call("machines")["machines"] if x["id"] == m)
+
     until("commander-server is connected", lambda: machine()["owner"] and machine()["version"] == "0.0.1" and machine()["program"] == "commander-server")
     job = lambda: call(f"job?machine={m}")
     print("ok: paired with a code", flush=True)

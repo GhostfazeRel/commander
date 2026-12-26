@@ -38,10 +38,13 @@ const KEEP: Duration = Duration::from_secs(40);
 /// The largest messages: the first one, a request (a mod list, or a piece of a save), and an answer.
 const HELLO_SIZE: usize = 4 << 10;
 const REQUEST_SIZE: usize = 2 << 20;
-const ANSWER_SIZE: usize = 64 << 20;
+const HELPER_REQUEST_SIZE: usize = 256 << 10;
+const ANSWER_SIZE: usize = 8 << 20;
 /// Connections that didn't say who they are yet, from one address and from everywhere.
 const WAITING_EACH: usize = 8;
 const WAITING_ALL: usize = 48;
+/// How long an address that had a right key keeps its place when strangers fill all others.
+const GOOD_TIME: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Connections of one key at the same time.
 const EACH_KEY: usize = 16;
 /// Wrong keys and codes from one address before it is ignored for a while.
@@ -209,7 +212,10 @@ impl Drop for Listening {
 /// Who is connected or tried to, to keep limits.
 #[derive(Default)]
 struct Door {
-    waiting: HashMap<IpAddr, usize>,
+    /// Connections that didn't say who they are yet, the oldest first.
+    waiting: Vec<(u64, IpAddr, Option<TcpStream>)>,
+    last: u64,
+    good: HashMap<IpAddr, Instant>,
     keys: HashMap<String, usize>,
     wrong: HashMap<IpAddr, (u32, Instant)>,
 }
@@ -223,19 +229,38 @@ fn caller(ip: IpAddr) -> IpAddr {
 }
 
 impl Door {
-    /// Whether a new connection may come in. It counts as waiting then.
-    fn enter(&mut self, ip: IpAddr) -> bool {
+    /// Let a new connection in, if it may, and give its number. When strangers fill the room, the one who waits longest
+    /// has to go, so that they can't keep others out by saying nothing.
+    fn enter(&mut self, ip: IpAddr, tcp: Option<TcpStream>) -> Option<u64> {
         self.wrong.retain(|_, (_, last)| last.elapsed() < WRONG_TIME);
-        let mine = self.waiting.get(&ip).copied().unwrap_or(0);
-        let ok = mine < WAITING_EACH && self.waiting.values().sum::<usize>() < WAITING_ALL && self.wrong.get(&ip).is_none_or(|w| w.0 < WRONG_MOST);
-        if ok {
-            *self.waiting.entry(ip).or_default() += 1;
+        self.good.retain(|_, last| last.elapsed() < GOOD_TIME);
+        if self.waiting.iter().filter(|w| w.1 == ip).count() >= WAITING_EACH || self.wrong.get(&ip).is_some_and(|w| w.0 >= WRONG_MOST) {
+            return None;
         }
-        ok
+        if !self.good.contains_key(&ip) {
+            let strangers: Vec<u64> = self.waiting.iter().filter(|w| !self.good.contains_key(&w.1)).map(|w| w.0).collect();
+            if strangers.len() >= WAITING_ALL {
+                self.known(strangers[0]);
+            }
+        }
+        self.last += 1;
+        self.waiting.push((self.last, ip, tcp));
+        Some(self.last)
     }
 
-    fn known(&mut self, ip: IpAddr) {
-        less(&mut self.waiting, &ip);
+    /// Someone doesn't wait any more. A connection that is still in here gets cut off when it is sent away.
+    fn known(&mut self, number: u64) {
+        if let Some(i) = self.waiting.iter().position(|w| w.0 == number)
+            && let (_, _, Some(tcp)) = self.waiting.remove(i)
+        {
+            let _ = tcp.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// This one had a right key, so it stays.
+    fn welcome(&mut self, number: u64, ip: IpAddr) {
+        self.waiting.retain(|w| w.0 != number);
+        self.good.insert(ip, Instant::now());
     }
 
     fn wrong(&mut self, ip: IpAddr) {
@@ -278,16 +303,14 @@ pub fn listen(app: &Arc<App>, port: u16) -> Res<Listening> {
                 continue;
             };
             let Ok(ip) = tcp.peer_addr().map(|a| caller(a.ip())) else { continue };
-            if !door.lock().unwrap().enter(ip) {
-                continue;
-            }
+            let Some(number) = door.lock().unwrap().enter(ip, tcp.try_clone().ok()) else { continue };
             let (app, config, inside, stopped) = (app.clone(), config.clone(), door.clone(), stopped.clone());
             let begun = thread::Builder::new().spawn(move || {
-                let mut visit = Visit { door: &inside, ip, waiting: true, key: None };
+                let mut visit = Visit { door: &inside, ip, number, key: None };
                 let _ = answer(&app, config, tcp, &stopped, &mut visit);
             });
             if begun.is_err() {
-                door.lock().unwrap().known(ip);
+                door.lock().unwrap().known(number);
             }
         }
     });
@@ -298,16 +321,14 @@ pub fn listen(app: &Arc<App>, port: u16) -> Res<Listening> {
 struct Visit<'a> {
     door: &'a Mutex<Door>,
     ip: IpAddr,
-    waiting: bool,
+    number: u64,
     key: Option<String>,
 }
 
 impl Drop for Visit<'_> {
     fn drop(&mut self) {
         let mut door = self.door.lock().unwrap_or_else(|e| e.into_inner());
-        if self.waiting {
-            door.known(self.ip);
-        }
+        door.known(self.number);
         if let Some(key) = &self.key {
             less(&mut door.keys, key);
         }
@@ -341,11 +362,12 @@ fn answer(app: &Arc<App>, config: Arc<ServerConfig>, tcp: TcpStream, stopped: &A
             return send(&mut s, &json!({"error": [code, e]}));
         }
     };
-    let id = app.access.who(&key).map(|w| text(&w, "id").to_string()).unwrap_or_default();
+    let who = app.access.who(&key).unwrap_or_default();
+    let id = text(&who, "id").to_string();
+    let most = if who["owner"] == true { REQUEST_SIZE } else { HELPER_REQUEST_SIZE };
     {
         let mut door = visit.door.lock().unwrap();
-        door.known(visit.ip);
-        visit.waiting = false;
+        door.welcome(visit.number, visit.ip);
         let count = door.keys.entry(id.clone()).or_default();
         *count += 1;
         visit.key = Some(id);
@@ -359,7 +381,7 @@ fn answer(app: &Arc<App>, config: Arc<ServerConfig>, tcp: TcpStream, stopped: &A
     let other = hello["protocol"] != PROTOCOL;
     loop {
         s.sock.end = Instant::now() + IDLE;
-        let request = receive(&mut s, REQUEST_SIZE)?;
+        let request = receive(&mut s, most)?;
         if stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -558,7 +580,7 @@ impl Machine {
         drop(seen);
         let mut answer = answer?;
         refused(&answer)?;
-        Ok(answer["ok"].take())
+        Ok(answer.get_mut("ok").map(Value::take).unwrap_or_default()) // the other computer may answer anything
     }
 
     fn exchange(&self, request: &Value, change: bool) -> Res<Value> {
@@ -856,11 +878,22 @@ mod tests {
         let mut door = Door::default();
         let (bad, good) = ("203.0.113.7".parse().unwrap(), "203.0.113.8".parse().unwrap());
         for _ in 0..WRONG_MOST {
-            assert!(door.enter(bad));
-            door.known(bad);
+            let number = door.enter(bad, None).unwrap();
+            door.known(number);
             door.wrong(bad);
         }
-        assert!(!door.enter(bad) && door.enter(good));
+        assert!(door.enter(bad, None).is_none() && door.enter(good, None).is_some());
+
+        // Strangers from many addresses can fill the room, but they only push each other out.
+        let mut door = Door::default();
+        let number = door.enter(good, None).unwrap();
+        door.welcome(number, good);
+        let known = door.enter(good, None).unwrap();
+        for i in 0..200u8 {
+            assert!(door.enter(IpAddr::from([198, 51, 100, i]), None).is_some());
+        }
+        assert_eq!(door.waiting.len(), WAITING_ALL + 1);
+        assert!(door.waiting.iter().any(|w| w.0 == known) && door.enter(good, None).is_some());
         assert_eq!(caller("2001:db8:1:2:3::4".parse().unwrap()), caller("2001:db8:1:2::9".parse().unwrap()));
 
         // Turning sharing off ends connections that are open.

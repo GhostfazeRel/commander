@@ -368,12 +368,21 @@ fn plain(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).flat_map(|c| "\\*_~`|[]()<>#".contains(c).then_some('\\').into_iter().chain([c])).collect()
 }
 
+/// Limits, so that a helper can't fill the memory or the disk. Far more than anyone needs.
+const MODS_MOST: usize = 500;
+const OFF_MOST: usize = 1000;
+const PRESETS_MOST: usize = 100;
+const SAVE_BACKUPS_MOST: usize = 20;
+
 /// The mods in a shared list: a list of mods, or a whole server config.
 fn shared_mods(text: &str) -> Res<Vec<Value>> {
     let text = text.trim().trim_start_matches('\u{feff}').trim_end_matches(',');
     let found = [text.to_string(), format!("{{{text}}}"), format!("[{text}]")].iter().find_map(|t| serde_json::from_str::<Value>(t).ok());
     let Some(v) = found else { return bad("That is not a mod list. Copy all of it, from the first bracket to the last.") };
     let list = [&v["game"]["mods"], &v["mods"], &v].into_iter().find_map(Value::as_array).map_or(&[][..], |a| a);
+    if list.len() > MODS_MOST {
+        return bad(format!("There are more than {MODS_MOST} mods in that list."));
+    }
     let mut out: Vec<Value> = vec![];
     for m in list {
         let id = mod_id(m).to_ascii_uppercase();
@@ -512,8 +521,13 @@ pub fn computer_name() -> String {
 pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     let mut f = fs::File::create(&tmp)?;
-    if let Ok(meta) = fs::metadata(path) {
-        f.set_permissions(meta.permissions())?;
+    match fs::metadata(path) {
+        Ok(meta) => f.set_permissions(meta.permissions())?,
+        // Configs hold passwords.
+        #[cfg(unix)]
+        Err(_) => f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?,
+        #[cfg(windows)]
+        Err(_) => {}
     }
     f.write_all(text.as_bytes())?;
     f.sync_all()?;
@@ -671,9 +685,10 @@ impl Panel {
         let mut off = self.off_mods()?;
         for (i, m) in mods(old).iter().enumerate().filter(|(_, m)| !keep.contains(mod_id(m))) {
             off.retain(|o| mod_id(&o["mod"]) != mod_id(m));
-            let next: Vec<_> = mods(old)[i + 1..].iter().map(mod_id).collect();
+            let next: Vec<_> = mods(old)[i + 1..].iter().take(20).map(mod_id).collect();
             off.push(json!({"mod": m, "next": next}));
         }
+        off.drain(..off.len().saturating_sub(OFF_MOST));
         let stem = format!("{}panel-{}", self.backup_prefix(), stamp(epoch(SystemTime::now()) as u64));
         let mut backup = self.config.with_file_name(&stem);
         let mut n = 2;
@@ -1011,6 +1026,7 @@ impl Panel {
                 let new = json!({"name": name, "scenarioId": config["game"]["scenarioId"], "mods": mods(&config)});
                 match at {
                     Some(i) => list[i] = new,
+                    None if list.len() >= PRESETS_MOST => return bad("There are too many presets. Delete one first."),
                     None => list.push(new),
                 }
             }
@@ -2060,7 +2076,7 @@ impl App {
             entry
         };
         let text = to_text(&list.iter().map(entry).collect());
-        fs::create_dir_all(dir).and_then(|_| write_atomic(&self.file, &text)).map_err(fail("Can't save the server list"))
+        fs::create_dir_all(dir).and_then(|_| write_private(&self.file, &text)).map_err(fail("Can't save the server list"))
     }
 
     pub(crate) fn readable(&self) -> Res<()> {
@@ -2228,7 +2244,7 @@ impl App {
         }
         let password = random_password()?;
         let folder = self.file.with_file_name("");
-        fs::create_dir_all(folder).and_then(|_| write_atomic(&file, &password)).map_err(fail("Can't save the LAN password"))?;
+        fs::create_dir_all(folder).and_then(|_| write_private(&file, &password)).map_err(fail("Can't save the LAN password"))?;
         Ok(password)
     }
 
@@ -2474,6 +2490,14 @@ impl Panel {
             })
             .collect();
         Ok(json!({"saves": saves, "backups": backups}))
+    }
+
+    /// Save games are big, and only the owner can delete backups.
+    pub fn helper_may_back_up(&self) -> Res<()> {
+        if self.backed_up().len() >= SAVE_BACKUPS_MOST {
+            return Err((409, format!("There are {SAVE_BACKUPS_MOST} backups already. Ask the owner to delete old ones first.")));
+        }
+        Ok(())
     }
 
     /// Copy a save into a new backup and give the backup's name. It only gets that name when it is complete.
@@ -3192,6 +3216,25 @@ mod tests {
 
     fn order(p: &Panel) -> String {
         mods(&p.read_config().unwrap().0).iter().map(mod_id).collect()
+    }
+
+    #[test]
+    fn huge_mod_lists_are_refused_and_little_is_kept() {
+        let list = |from: usize, n: usize| json!((from..from + n).map(|i| json!({"modId": format!("{i:016X}")})).collect::<Vec<_>>());
+        assert!(shared_mods(&list(0, MODS_MOST + 1).to_string()).is_err());
+        assert_eq!(shared_mods(&list(0, MODS_MOST).to_string()).unwrap().len(), MODS_MOST);
+        let dir = std::env::temp_dir().join(format!("commander-huge-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let config = |n: usize| json!({"game": {"mods": list(n * MODS_MOST, MODS_MOST)}});
+        let p = Panel::new(&json!({"dir": dir})).unwrap();
+        for n in 0..4 {
+            fs::write(dir.join("config.json"), config(n).to_string()).unwrap();
+            p.save_config(&config(n), &config(n + 1)).unwrap();
+        }
+        let off = p.off_mods().unwrap();
+        assert_eq!((off.len(), off[0]["next"].as_array().unwrap().len()), (OFF_MOST, 20));
+        assert!(fs::metadata(p.off_path()).unwrap().len() < 2_000_000);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

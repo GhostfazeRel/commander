@@ -529,6 +529,10 @@ impl Window {
 
     /// Open another server, asking first if that loses unsaved mod changes.
     pub fn open_server(&mut self, id: &str) {
+        // It becomes part of our requests, and may come from another computer.
+        if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '@') {
+            return;
+        }
         if self.edits.is_empty() {
             return self.show(id);
         }

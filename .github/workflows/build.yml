@@ -71,7 +71,7 @@ jobs:
         shell: powershell
         run: |
           Get-Content -Raw install-server.ps1 | Invoke-Expression
-          $v = & "$env:LOCALAPPDATA\Programs\commander-server\commander-server.exe" --version | Out-String
+          $v = & "$env:ProgramFiles\commander-server\commander-server.cmd" --version | Out-String
           if ("v$($v.Trim())" -ne $env:GITHUB_REF_NAME) { throw "Wrong version: $v" }
       - if: runner.os == 'Windows'
         shell: powershell

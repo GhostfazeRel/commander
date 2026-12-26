@@ -17,7 +17,7 @@ pub fn page_is_gone() -> String {
     let install = if cfg!(windows) {
         "irm https://raw.githubusercontent.com/GhostfazeRel/commander/main/install-server.ps1 | iex   (in PowerShell as administrator)"
     } else {
-        "curl -fsSL https://raw.githubusercontent.com/GhostfazeRel/commander/main/install-server.sh | sh"
+        "curl -fsSL https://raw.githubusercontent.com/GhostfazeRel/commander/main/install-server.sh | sh -s -- \"$(id -un)\""
     };
     format!(
         "The Commander page in the browser is gone since version 1.1.0. commander-server replaces it: you control this machine from the Commander window on your own PC.\n\n\

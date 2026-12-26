@@ -98,7 +98,8 @@ Backups are in `commander-saves` in the server's profile folder.
 ## Cloud servers
 
 Commander can control Arma servers on a machine that you rent, with the same buttons as at home. A small program called
-**commander-server** runs there. It has no window, starts with the machine, and never runs as root or administrator.
+**commander-server** runs there. It has no window, starts with the machine, and never runs as root or administrator:
+on Linux it has its own user, on Windows it uses the limited account "Local Service".
 You need a machine you can log in to (a VPS or a dedicated server). Rented game servers that only give you a web page don't work.
 
 **1. On the cloud machine**, paste one line. Linux (64-bit Intel or AMD, Ubuntu 22.04, Debian 12 or newer), over SSH:
@@ -113,7 +114,8 @@ Windows, in PowerShell as administrator:
 irm https://raw.githubusercontent.com/GhostfazeRel/commander/main/install-server.ps1 | iex
 ```
 
-**2. On your PC**, open **Servers > Add a cloud server** and paste the code that it shows. The code works once, for 10 minutes. For a new one, run `commander-server code`.
+**2. On your PC**, open **Servers > Add a cloud server** and paste the code that it shows. The code works once, for 10 minutes. For a new one, run `commander-server code`,
+on Windows `& "C:\Program Files\commander-server\commander-server.cmd" code`.
 
 **3. Ports.** Commander needs TCP 8792, players need UDP 2001. The installer opens 8792 in the machine's own firewall (ufw, firewalld or Windows); many
 providers have another firewall on their website, where you have to open both.
@@ -121,15 +123,16 @@ providers have another firewall on their website, where you have to open both.
 Then press **Install a new server** there, **Add a server** if it already has one, or **Move** next to a server on your PC. Moving copies its settings, passwords, mod
 list, turned-off mods, presets and save games. The Arma server and the mods are downloaded on the cloud machine. The server on your PC stays as it is.
 
-On Linux, when you install as root, commander-server gets its own user called `commander`. To use an Arma server that another user already has there, name that user:
+On Linux commander-server gets its own user called `commander`. To use an Arma server that another user already has there, name that user:
 `curl -fsSL https://raw.githubusercontent.com/GhostfazeRel/commander/main/install-server.sh | sh -s -- NAME`.
 
 When a new version is out, press **Update commander-server** in **Servers**. Arma servers keep running.
 
 To remove it from Linux: `systemctl disable --now commander-server`, then delete `/etc/systemd/system/commander-server.service`, `/usr/local/bin/commander-server` and
-`~/.local/share/commander-server` of its user. On Windows: delete the task `commander-server` in the Task Scheduler and `%LOCALAPPDATA%\Programs\commander-server`.
+`~/.local/share/commander-server` of its user. On Windows: delete the task `commander-server` in the Task Scheduler,
+`C:\Program Files\commander-server` and `C:\ProgramData\commander-server`. Arma servers that you installed through it are in the same places, so save them first if you want to keep them.
 
-**Used `commander --web` before?** That page is gone since 1.1.0. Install commander-server as above, as the same user; it takes over your server list and automation.
+**Used `commander --web` before?** That page is gone since 1.1.0. Install commander-server as above, but name the user who ran it, as in the last line; it takes over your server list and automation.
 
 ## Helpers
 
