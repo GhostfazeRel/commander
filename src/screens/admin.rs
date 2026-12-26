@@ -56,8 +56,10 @@ pub fn draw(w: &mut Window) {
     let close = screen(&ctx, "Admin", 720.0, |ui| {
         if admin {
             draw_admin(ui, w, &mut s, running);
+        } else if !w.owner() {
+            ui.label("The owner of this server hasn't turned on admin controls yet. Without them players can't be listed, kicked or banned.");
         } else {
-            ui.label("Admin controls let this panel list, kick and ban players. Turning them on adds remote admin to the server config, with a random password, reachable from this PC only. A backup is made first.");
+            ui.label("Admin controls let this panel list, kick and ban players. Turning them on adds remote admin to the server config, with a random password, reachable only from the computer it runs on. A backup is made first.");
             ui.add_space(8.0);
             if ui.add_enabled(!s.enabling, main_button("Turn on admin controls")).clicked() {
                 enable(w, &mut s);

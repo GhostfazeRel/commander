@@ -67,7 +67,7 @@ fn row(ui: &mut Ui, s: &Value, about: String, buttons: impl FnOnce(&mut Ui)) {
 
 pub fn draw(w: &mut Window) {
     let Some(found) = w.screens.saves.found.clone() else { return };
-    let (on, busy) = (w.state["running"] == true, w.screens.saves.busy);
+    let (on, busy, owner) = (w.state["running"] == true, w.screens.saves.busy, w.owner());
     let when = |s: &Value, key: &str| ago(s[key].as_f64().unwrap_or(0.0));
     let ctx = w.ctx.clone();
     let close = screen(&ctx, "Save games", 720.0, |ui| {
@@ -99,7 +99,7 @@ pub fn draw(w: &mut Window) {
         for b in backups {
             row(ui, b, format!("Saved {} · backed up {}", when(b, "time").to_lowercase(), when(b, "made").to_lowercase()), |ui| {
                 let id = text(b, "id").to_string();
-                if ui.add_enabled(!busy, danger_button("Delete")).clicked() {
+                if owner && ui.add_enabled(!busy, danger_button("Delete")).clicked() {
                     let id = id.clone();
                     w.confirm(format!("Delete the backup of {}? This can't be undone.", title(b)), "Delete", |w| change(w, "delete", id, "Backup deleted."));
                 }

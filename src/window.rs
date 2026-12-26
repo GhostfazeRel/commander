@@ -66,6 +66,8 @@ pub struct Window {
 
     pub server: String,
     pub servers: Vec<Value>,
+    /// The mods and backups of the open server are here.
+    loaded: bool,
     pub state: Value,
     /// Why there is no state, if there is none.
     pub trouble: String,
@@ -103,7 +105,7 @@ pub fn list(v: &Value) -> &[Value] {
 }
 
 /// Compared number by number, so 1.0.10 is newer than 1.0.9.
-fn newer(a: &str, b: &str) -> bool {
+pub fn newer(a: &str, b: &str) -> bool {
     let parts = |v: &str| {
         let mut n: Vec<u64> = v.split('.').map(|p| p.parse().unwrap_or(0)).collect();
         while n.last() == Some(&0) {
@@ -160,7 +162,7 @@ impl Window {
         let server = LAST.lock().unwrap().clone();
         let (state, log, stats, latest) = (Value::Null, Value::Null, Value::Null, Value::Null);
         let mut w = Window {
-            app, ctx: ctx.clone(), send, answers, looking: false, looked: None, server, servers: vec![], state, trouble: String::new(), log, run: String::new(), stats,
+            app, ctx: ctx.clone(), send, answers, looking: false, looked: None, server, servers: vec![], loaded: false, state, trouble: String::new(), log, run: String::new(), stats,
             busy: String::new(), stopping: None, mods: vec![], rev: Value::Null, edits: BTreeMap::new(), latest, checking: false, saving: false, filter: String::new(),
             backups: vec![], backups_rev: Value::Null, screens: Screens::default(), question: None, toast: None,
         };
@@ -168,22 +170,55 @@ impl Window {
         w
     }
 
+    // ---------- servers on other computers ----------
+
+    #[cfg(test)]
+    pub fn saving(&self) -> bool {
+        self.saving
+    }
+
+    /// The open server's line in the list.
+    fn listed(&self) -> &Value {
+        self.servers.iter().find(|s| text(s, "id") == self.server).unwrap_or(&Value::Null)
+    }
+
+    /// Whether the open server is on another computer.
+    pub fn away(&self) -> bool {
+        self.server.contains('@')
+    }
+
+    /// Whether everything is allowed on the open server.
+    pub fn owner(&self) -> bool {
+        !self.away() || self.listed()["owner"] == true
+    }
+
+    /// Whether we may do something on the open server. It checks that again itself; this only hides what wouldn't work.
+    pub fn may(&self, right: &str) -> bool {
+        self.owner() || list(&self.listed()["rights"]).iter().any(|r| r == right)
+    }
+
     // ---------- asking the server code ----------
 
     /// Ask for `url` (like "log?run=X") on another thread, for the open server. `then` runs when the answer is here,
     /// unless another server was opened meanwhile.
     pub fn ask(&self, url: &str, body: Option<Value>, then: impl FnOnce(&mut Window, Res<Value>) + Send + 'static) {
+        let server = self.server.clone();
+        self.ask_any(url, body, move |w, r| {
+            if w.server == server {
+                then(w, r);
+            }
+        });
+    }
+
+    /// The same for things that aren't about the open server: `then` always runs.
+    pub fn ask_any(&self, url: &str, body: Option<Value>, then: impl FnOnce(&mut Window, Res<Value>) + Send + 'static) {
         let (path, query) = url.split_once('?').unwrap_or((url, ""));
         // The first "server" wins, so a url can name another one than the open server.
-        let (url, server) = (format!("{path}?{query}&server={}", self.server), self.server.clone());
+        let url = format!("{path}?{query}&server={}", self.server);
         let (app, send, ctx) = (self.app.clone(), self.send.clone(), self.ctx.clone());
         thread::spawn(move || {
             let answer = call(&app, &url, body.as_ref());
-            let _ = send.send(Box::new(move |w: &mut Window| {
-                if w.server == server {
-                    then(w, answer);
-                }
-            }));
+            let _ = send.send(Box::new(move |w: &mut Window| then(w, answer)));
             ctx.request_repaint();
         });
     }
@@ -231,8 +266,18 @@ impl Window {
         }
         let Some((state, log, stats)) = rest.filter(|_| run == self.run) else { return self.looked = None };
         match state {
-            Ok(v) => (self.state, self.trouble) = (v, String::new()),
-            Err((_, e)) => self.trouble = e,
+            Ok(v) => {
+                (self.state, self.trouble) = (v, String::new());
+                if !self.loaded {
+                    self.load_config();
+                }
+            }
+            Err((_, e)) => {
+                self.trouble = e;
+                if self.away() {
+                    self.state = Value::Null; // nobody knows what it does now
+                }
+            }
         }
         let on = self.state["running"] == true;
         if !on {
@@ -254,19 +299,19 @@ impl Window {
         (self.state, self.log, self.stats, self.latest) = (Value::Null, Value::Null, Value::Null, Value::Null);
         (self.run, self.busy, self.trouble, self.stopping) = (String::new(), String::new(), String::new(), None);
         (self.mods, self.backups, self.looked) = (vec![], vec![], None);
-        (self.checking, self.saving) = (false, false);
+        (self.checking, self.saving, self.loaded) = (false, false, false);
         self.edits.clear();
         self.screens.close_for_server();
         self.load_config();
     }
 
     pub fn load_config(&mut self) {
-        if self.server.is_empty() || self.server == "lan" {
+        if self.server.is_empty() || self.server == "lan" || !self.may("mods") {
             return;
         }
         self.ask("mods", None, |w, r| match r {
             Ok(v) => {
-                (w.mods, w.rev) = (list(&v["mods"]).to_vec(), v["rev"].clone());
+                (w.mods, w.rev, w.loaded) = (list(&v["mods"]).to_vec(), v["rev"].clone(), true);
                 w.edits.clear();
             }
             Err((_, e)) => w.say(e),
@@ -413,7 +458,8 @@ impl Window {
 
     fn subtitle(&self) -> String {
         if !self.trouble.is_empty() {
-            return self.trouble.clone();
+            let at = text(self.listed(), "machineName");
+            return if at.is_empty() { self.trouble.clone() } else { format!("{at} · {}", self.trouble) };
         }
         if self.servers.is_empty() {
             return if self.looked.is_some() && !self.looking { "No server yet" } else { "Loading…" }.into();
@@ -422,6 +468,7 @@ impl Window {
         let on = s["running"] == true;
         let players: Vec<_> = list(&s["players"]).iter().filter_map(Value::as_str).collect();
         let parts = [
+            text(self.listed(), "machineName").to_string(),
             if self.busy.is_empty() { text(s, "note").to_string() } else { self.busy.clone() },
             if s["needsRestart"] == true && self.busy.is_empty() { "Restart to use the saved config".into() } else { String::new() },
             text(s, "scenario").to_string(),
@@ -435,7 +482,7 @@ impl Window {
     /// From right to left.
     fn draw_buttons(&mut self, ui: &mut Ui) {
         let (on, known, lan) = (self.state["running"] == true, !self.state.is_null(), self.server == "lan");
-        if known && !lan {
+        if known && !lan && self.may("power") {
             ui.add_enabled_ui(self.busy.is_empty(), |ui| {
                 if !on && ui.add(main_button("Start")).clicked() {
                     self.act("start", "Starting…");
@@ -459,17 +506,17 @@ impl Window {
             }
         }
         if known && !lan {
-            if ui.add(button("Automation")).clicked() {
+            if self.owner() && ui.add(button("Automation")).clicked() {
                 screens::automation::open(self);
             }
-            if ui.add(button("Saves")).clicked() {
+            if self.may("saves") && ui.add(button("Saves")).clicked() {
                 screens::saves::open(self);
             }
-            if ui.add(button("Settings")).clicked() {
+            if self.may("settings") && ui.add(button("Settings")).clicked() {
                 screens::settings::open(self);
             }
         }
-        if known && ui.add(button("Admin")).clicked() {
+        if known && self.may("players") && ui.add(button("Admin")).clicked() {
             screens::admin::open(self);
         }
         if ui.add(button("Servers")).clicked() {
@@ -863,6 +910,24 @@ impl Window {
         });
     }
 
+    /// For a helper who may see neither mods nor logs.
+    fn draw_little(&mut self, ui: &mut Ui, rect: Rect) {
+        panel(ui, rect, vec2(26.0, 20.0), |ui| {
+            ui.label(label("Players"));
+            ui.add_space(6.0);
+            self.draw_starting(ui);
+            let players = list(&self.state["players"]);
+            if players.is_empty() && !self.state.is_null() {
+                ui.label(dim("Nobody is online."));
+            }
+            for p in players.iter().filter_map(Value::as_str) {
+                ui.add(Label::new(p).truncate());
+            }
+            ui.add_space(10.0);
+            ui.label(dim("The owner of this server decides what you can see and do here. Ask them if you need more."));
+        });
+    }
+
     fn draw_question(&mut self) {
         let Some(q) = &self.question else { return };
         let mut answer = None;
@@ -926,15 +991,21 @@ impl eframe::App for Window {
         let body = Rect::from_min_max(pos2(area.left(), speed.bottom() + gap), pos2(area.right(), foot.top() - 12.0));
         self.draw_header(ui, header);
         self.draw_speed(ui, speed);
-        if self.server == "lan" {
+        let (mods, logs) = (self.server != "lan" && self.may("mods"), self.may("logs"));
+        // Before the first server is known, the panels are drawn empty.
+        if !mods && !logs {
+            self.draw_little(ui, body);
+        } else if !mods {
             self.draw_problems(ui, body);
         } else {
             let (left, right) = body.split_left_right_at_x(body.left() + body.width() * 0.53);
             let (left, right) = (Rect::from_min_max(left.min, left.max - vec2(gap / 2.0, 0.0)), Rect::from_min_max(right.min + vec2(gap / 2.0, 0.0), right.max));
             let (top, bottom) = right.split_top_bottom_at_y(right.top() + right.height() * 0.56);
             self.draw_mods(ui, left);
-            self.draw_problems(ui, Rect::from_min_max(top.min, top.max - vec2(0.0, gap / 2.0)));
-            self.draw_backups(ui, Rect::from_min_max(bottom.min + vec2(0.0, gap / 2.0), bottom.max));
+            if logs {
+                self.draw_problems(ui, Rect::from_min_max(top.min, top.max - vec2(0.0, gap / 2.0)));
+            }
+            self.draw_backups(ui, if logs { Rect::from_min_max(bottom.min + vec2(0.0, gap / 2.0), bottom.max) } else { right });
         }
         let version = ui.painter().text(foot.center() - vec2(24.0, 0.0), Align2::CENTER_CENTER, format!("COMMANDER {VERSION}  ·"), mono(11.0), DIM);
         let at = Rect::from_min_size(pos2(version.right() + 6.0, foot.center().y - 9.0), vec2(40.0, 18.0));

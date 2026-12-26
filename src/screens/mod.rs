@@ -3,6 +3,7 @@
 
 pub mod admin;
 pub mod automation;
+pub mod helpers;
 pub mod log;
 pub mod mods;
 pub mod saves;
@@ -16,6 +17,7 @@ use crate::window::Window;
 pub struct Screens {
     pub admin: admin::State,
     pub automation: automation::State,
+    pub helpers: helpers::State,
     pub log: log::State,
     pub mods: mods::State,
     pub saves: saves::State,
@@ -25,9 +27,9 @@ pub struct Screens {
 }
 
 impl Screens {
-    /// Another server was opened: only the server list and the update prompt stay.
+    /// Another server was opened: only what isn't about one server stays.
     pub fn close_for_server(&mut self) {
-        *self = Screens { servers: std::mem::take(&mut self.servers), update: std::mem::take(&mut self.update), ..Default::default() };
+        *self = Screens { servers: std::mem::take(&mut self.servers), helpers: std::mem::take(&mut self.helpers), update: std::mem::take(&mut self.update), ..Default::default() };
     }
 }
 
@@ -38,6 +40,7 @@ pub fn draw(w: &mut Window) {
     mods::draw(w);
     saves::draw(w);
     servers::draw(w);
+    helpers::draw(w);
     settings::draw(w);
     update::draw(w);
 }

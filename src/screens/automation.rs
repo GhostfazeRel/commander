@@ -56,13 +56,14 @@ impl Form {
     }
 
     fn draw(&mut self, ui: &mut Ui, w: &mut Window) {
-        ui.label(dim("Works while Commander is running, also with this window closed."));
+        let away = w.away();
+        ui.label(dim(if away { "This server is on another computer. commander-server takes care of it there, also while your PC is off." } else { "Works while Commander is running, also with this window closed." }));
         ui.add_space(6.0);
         toggle(ui, &mut self.crash, "Start the server again after a crash");
         ui.label(dim("After 3 crashes in 10 minutes it stays off. Stop the server here in Commander: if it's killed in another way, that counts as a crash."));
         ui.add_space(6.0);
         field(ui, "Restart every day at", input(&mut self.times, "06:00, 18:00"));
-        ui.label(dim("This computer's time. Leave it empty for no planned restarts."));
+        ui.label(dim(if away { "The time on that computer, which can be in another time zone. Leave it empty for no planned restarts." } else { "This computer's time. Leave it empty for no planned restarts." }));
         toggle(ui, &mut self.when_empty, "Wait until nobody is playing");
         ui.add_space(6.0);
         let hint = if self.saved_link { "Paste another link to replace the saved one" } else { "https://discord.com/api/webhooks/…" };
@@ -79,13 +80,15 @@ impl Form {
             });
         }
         toggle(ui, &mut self.names, "Also post the names of players who join or leave");
-        ui.add_space(10.0);
-        ui.label(label("Desktop alerts"));
-        toggle(ui, &mut self.tell_crash, "When the server crashes");
-        toggle(ui, &mut self.tell_start_stop, "When it starts or stops");
-        toggle(ui, &mut self.tell_join, "When a player joins");
-        ui.add_space(10.0);
-        toggle(ui, &mut self.startup, "Start Commander with this computer (for all servers)");
+        if !away {
+            ui.add_space(10.0);
+            ui.label(label("Desktop alerts"));
+            toggle(ui, &mut self.tell_crash, "When the server crashes");
+            toggle(ui, &mut self.tell_start_stop, "When it starts or stops");
+            toggle(ui, &mut self.tell_join, "When a player joins");
+            ui.add_space(10.0);
+            toggle(ui, &mut self.startup, "Start Commander with this computer (for all servers)");
+        }
         ui.add_space(8.0);
         if ui.add_enabled(!self.saving, main_button("Save")).clicked() {
             self.saving = true;

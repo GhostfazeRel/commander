@@ -355,9 +355,8 @@ fn answer(app: &Arc<App>, config: Arc<ServerConfig>, tcp: TcpStream, stopped: &A
     }
     s.sock.end = Instant::now() + HELLO_TIME;
     send(&mut s, &welcome)?;
-    if hello["protocol"] != PROTOCOL {
-        return Ok(()); // the other side sees the number in our welcome and says who has to update
-    }
+    // The other side sees the number in our welcome and says who has to update. Updating us must work even then.
+    let other = hello["protocol"] != PROTOCOL;
     loop {
         s.sock.end = Instant::now() + IDLE;
         let request = receive(&mut s, REQUEST_SIZE)?;
@@ -365,6 +364,7 @@ fn answer(app: &Arc<App>, config: Arc<ServerConfig>, tcp: TcpStream, stopped: &A
             return Ok(());
         }
         let answer = match app.access.who(&key) {
+            Some(_) if other && request["path"] != "update" => return Ok(()),
             Some(who) => remote_call(app, &who, &request),
             None => Err((403, "The owner removed you.".into())),
         };
@@ -414,7 +414,12 @@ impl ServerCertVerifier for Pinned {
 
 type Stream = StreamOwned<ClientConnection, Timed>;
 
-fn connect(host: &str, port: u16, print: [u8; 32], hello: Value) -> Res<(Stream, Value)> {
+/// The program there is too old for ours, or ours for it.
+const THEY_ARE_OLD: u16 = 426;
+const WE_ARE_OLD: u16 = 505;
+
+/// `old_too` accepts a computer with an older program, which can only be told to update.
+fn connect(host: &str, port: u16, print: [u8; 32], hello: Value, old_too: bool) -> Res<(Stream, Value)> {
     let place = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
     let addresses: Vec<_> = (host, port).to_socket_addrs().map_err(|_| (502, format!("Can't find the address {host}. Check your internet connection and the address.")))?.collect();
     let mut tcp = Err(io::ErrorKind::AddrNotAvailable.into());
@@ -453,8 +458,9 @@ fn connect(host: &str, port: u16, print: [u8; 32], hello: Value) -> Res<(Stream,
     refused(&welcome)?;
     match welcome["protocol"].as_u64() {
         Some(PROTOCOL) => Ok((s, welcome)),
-        Some(newer) if newer > PROTOCOL => Err((426, "Your Commander is too old for that computer. Update it, then it works again.".into())),
-        _ => Err((426, "The program on that computer is too old for your Commander. Its owner has to update it.".into())),
+        Some(newer) if newer > PROTOCOL => Err((WE_ARE_OLD, "Your Commander is too old for that computer. Update it, then it works again.".into())),
+        _ if old_too => Ok((s, welcome)),
+        _ => Err((THEY_ARE_OLD, "The program on that computer is too old for your Commander. Its owner has to update it.".into())),
     }
 }
 
@@ -487,6 +493,8 @@ pub struct Seen {
     pub trouble: Option<(Instant, String)>,
     /// It doesn't know our key any more. Asking again would only look like an attack.
     pub refused: bool,
+    /// Its program is too old, so its owner has to update it.
+    pub old: bool,
     asking: bool,
 }
 
@@ -494,7 +502,7 @@ impl Machine {
     /// Trade a code for a key.
     pub fn pair(code: &Code) -> Res<Machine> {
         let hello = json!({"protocol": PROTOCOL, "version": VERSION, "code": code.secret(), "name": computer_name()});
-        let (s, welcome) = connect(&code.host, code.port, code.print, hello)?;
+        let (s, welcome) = connect(&code.host, code.port, code.print, hello, false)?;
         let key = text(&welcome, "key").to_string();
         if key.is_empty() {
             return Err((502, "That computer didn't give this one a key. Ask for a new code.".into()));
@@ -527,6 +535,7 @@ impl Machine {
             let seen = self.seen.lock().unwrap();
             // Not every look should wait for a computer that just didn't answer.
             if let Some((when, why)) = &seen.trouble
+                && request["path"] != "update"
                 && (seen.refused || !change && when.elapsed() < Duration::from_secs(8))
             {
                 return Err((502, why.clone()));
@@ -541,6 +550,7 @@ impl Machine {
             }
             Ok(_) => seen.trouble = None,
             Err((code, e)) => {
+                seen.old = *code == THEY_ARE_OLD;
                 seen.refused |= *code == 403;
                 seen.trouble = Some((Instant::now(), e.clone()));
             }
@@ -570,7 +580,7 @@ impl Machine {
                 return Ok(answer);
             }
         }
-        let (mut s, _) = connect(&self.host, self.port, self.print, json!({"protocol": PROTOCOL, "version": VERSION, "key": self.key}))?;
+        let (mut s, _) = connect(&self.host, self.port, self.print, json!({"protocol": PROTOCOL, "version": VERSION, "key": self.key}), request["path"] == "update")?;
         let answer = talk(&mut s).map_err(|_| match change {
             true => (504, "The connection was lost before the answer came. Check whether it worked before you try again.".to_string()),
             false => (502, format!("The connection to {} was lost.", self.name)),
@@ -612,7 +622,7 @@ impl Machine {
     /// Forget that it failed, to try again right now.
     pub fn retry(&self) {
         let mut seen = self.seen.lock().unwrap();
-        (seen.trouble, seen.refused) = (None, false);
+        (seen.trouble, seen.refused, seen.old) = (None, false, false);
     }
 }
 

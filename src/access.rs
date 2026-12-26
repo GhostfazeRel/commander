@@ -47,7 +47,7 @@ fn needs(path: &str, change: bool) -> Option<&'static str> {
 }
 
 /// Requests about the whole computer, not about one server.
-const NO_SERVER: [&str; 9] = ["servers", "servers/forget", "job", "job/install", "job/cancel", "move/file", "update", "helpers", "machines"];
+const NO_SERVER: [&str; 12] = ["servers", "servers/forget", "job", "job/install", "job/cancel", "move/file", "update", "helpers", "machines", "search", "lan", "quit"];
 
 pub fn about_a_server(path: &str) -> bool {
     !NO_SERVER.contains(&path)

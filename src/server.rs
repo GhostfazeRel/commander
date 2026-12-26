@@ -2152,7 +2152,7 @@ impl App {
         let row = |m: &Arc<Machine>| {
             let seen = m.seen.lock().unwrap();
             json!({"id": m.id, "name": m.name, "host": m.host, "port": m.port, "owner": seen.last["owner"], "version": seen.last["version"], "program": seen.last["program"],
-                "rights": seen.last["rights"], "known": !seen.last.is_null(), "refused": seen.refused, "trouble": seen.trouble.as_ref().map(|t| &t.1)})
+                "rights": seen.last["rights"], "known": !seen.last.is_null(), "refused": seen.refused, "old": seen.old && seen.trouble.is_some(), "trouble": seen.trouble.as_ref().map(|t| &t.1)})
         };
         Ok(json!({"machines": machines.iter().map(row).collect::<Vec<_>>(), "moving": *self.moving.lock().unwrap()}))
     }
