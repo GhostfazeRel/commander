@@ -416,8 +416,8 @@ class Cloud:
             assert who.upper().endswith("LOCAL SERVICE"), f"must not run as administrator: {who}"
         else:
             shutil.copy(first, "/tmp/commander-server-test")  # our own folder is closed to other users
-            with open(ROOT / "install-server.sh") as script:  # the way "curl | sh" gives it
-                out = subprocess.run(["sudo", "env", "COMMANDER_SERVER_FILE=/tmp/commander-server-test", "sh"], stdin=script, capture_output=True, text=True)
+            with open(ROOT / "install-server.sh") as script:  # the way "curl | sh" gives it, as a normal user with sudo
+                out = subprocess.run(["sh"], env=dict(os.environ, COMMANDER_SERVER_FILE="/tmp/commander-server-test"), stdin=script, capture_output=True, text=True)
             assert out.returncode == 0 and "CMDR-" in out.stdout, out
             who = subprocess.run(["ps", "-o", "user=", "-C", "commander-server"], capture_output=True, text=True).stdout.split()
             assert who == ["commander"], f"must not run as root: {who}"

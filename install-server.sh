@@ -54,7 +54,7 @@ cat > /usr/local/bin/commander-server <<C
 #!/bin/sh
 [ "\$(id -un)" = "$user" ] && exec env -u XDG_CONFIG_HOME "$dir/commander-server" "\$@"
 [ "\$(id -u)" = 0 ] && exec runuser -u "$user" -- setsid -w env -u XDG_CONFIG_HOME HOME="$home" "$dir/commander-server" "\$@"
-exec sudo -u "$user" -H setsid -w "$dir/commander-server" "\$@"
+exec sudo -u "$user" -H setsid -w env -u XDG_CONFIG_HOME "$dir/commander-server" "\$@"
 C
 chmod 755 /usr/local/bin/commander-server
 
