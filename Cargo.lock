@@ -740,11 +740,13 @@ dependencies = [
 name = "commander"
 version = "1.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64",
  "eframe",
  "egui_kittest",
  "getrandom 0.4.4",
  "ksni",
+ "libc",
  "rcgen",
  "rustls",
  "serde",

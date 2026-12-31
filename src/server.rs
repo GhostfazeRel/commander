@@ -1,6 +1,7 @@
 //! Everything Commander does with servers. The window uses it through `call`, and other PCs through `access::remote_call`.
 
 use crate::access::{self, Access};
+use crate::care;
 use crate::link::{Code, Machine};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -56,6 +57,12 @@ pub(crate) const PUBLIC_ADDRESS: &str = match TEST_GITHUB {
 /// Only in the builds that tests/e2e.py makes, which control Commander through its local port.
 pub const FOR_TESTS: bool = TEST_GITHUB.is_some();
 /// The Arma Reforger server on Steam.
+/// The public half of the key that releases are signed with. The other half is not on GitHub, so someone
+/// who gets into the account there still can't send out an update. See release.sh.
+const SIGNED_BY: &str = match option_env!("COMMANDER_TEST_KEY") {
+    Some(k) => k,
+    None => "J+8ZqRdbIQ0H0Pt4Zng5nhZKJjiRJWdbMo+OlWR8Z14=",
+};
 const SERVER_APP: &str = "1874900";
 const WORKSHOP: &str = "https://reforger.armaplatform.com/workshop";
 const SERVER: &str = "ArmaReforgerServer";
@@ -108,9 +115,9 @@ pub fn text<'a>(v: &'a Value, key: &str) -> &'a str {
 /// One server on this machine.
 pub struct Panel {
     /// Folder with the server program.
-    dir: PathBuf,
-    config: PathBuf,
-    profile: PathBuf,
+    pub(crate) dir: PathBuf,
+    pub(crate) config: PathBuf,
+    pub(crate) profile: PathBuf,
     /// Extra start options, split at spaces.
     args: String,
     /// Remote admin password of a LAN game; only its profile folder is used then.
@@ -121,6 +128,8 @@ pub struct Panel {
     /// What Commander does by itself; see `automation`.
     auto: Mutex<Value>,
     life: Mutex<Life>,
+    /// People were told that the disk is nearly full.
+    pub(crate) told_disk: Mutex<bool>,
 }
 
 /// What `watch` remembers about a server between two looks.
@@ -138,6 +147,12 @@ struct Life {
     minute: Option<i32>,
     crashes: Vec<Instant>,
     players: Vec<String>,
+    /// When we first saw that players can join this run.
+    ready: Option<Instant>,
+    /// This run went well, so its mod versions are remembered.
+    good: bool,
+    /// When to look for a new save to back up.
+    saves_next: Option<Instant>,
     /// Shown on the page.
     note: String,
 }
@@ -174,7 +189,7 @@ fn server_program(dir: &Path) -> PathBuf {
 
 pub(crate) fn processes() -> System {
     let mut s = System::new().expect("this system can list processes");
-    let what = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).with_cwd(UpdateKind::Always).with_memory().without_tasks();
+    let what = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).with_cwd(UpdateKind::Always).with_memory().with_user(UpdateKind::Always).without_tasks();
     #[cfg(unix)]
     let what = what.with_environ(UpdateKind::Always); // for game_profile
     s.refresh_processes_specifics(ProcessesToUpdate::All, true, what);
@@ -335,10 +350,21 @@ fn automation(v: &Value) -> Res<Value> {
     if !webhook.is_empty() && webhook_path(webhook).is_none() {
         return bad("That is not a Discord webhook link. It starts with https://discord.com/api/webhooks/");
     }
+    let mut rotation: Vec<&str> = vec![];
+    for id in v["rotation"].as_array().map_or(&[][..], |a| a) {
+        let Some(id) = id.as_str().filter(|id| valid_scenario(id)) else { return bad(format!("{id} is not a scenario.")) };
+        if !rotation.iter().any(|known| known.eq_ignore_ascii_case(id)) {
+            rotation.push(id);
+        }
+    }
+    if rotation.len() > care::ROTATION_MOST {
+        return bad(format!("The rotation can have at most {} scenarios.", care::ROTATION_MOST));
+    }
     let on = |key: &str| v[key].as_bool().unwrap_or(false);
     // Desktop alerts. A crash is the one that nobody should miss.
     let crashes = v["notifyCrash"].as_bool().unwrap_or(true);
     Ok(json!({"crash": on("crash"), "times": times, "whenEmpty": on("whenEmpty"), "names": on("names"), "webhook": webhook,
+        "safeMods": on("safeMods"), "rotation": rotation, "armaUpdate": on("armaUpdate"), "backupSaves": on("backupSaves"),
         "notifyCrash": crashes, "notifyStartStop": on("notifyStartStop"), "notifyJoin": on("notifyJoin")}))
 }
 
@@ -407,31 +433,31 @@ fn shared_mods(text: &str) -> Res<Vec<Value>> {
 
 // ---------- config ----------
 
-fn mods(config: &Value) -> &[Value] {
+pub(crate) fn mods(config: &Value) -> &[Value] {
     config["game"]["mods"].as_array().map_or(&[], |a| a)
 }
 
-fn mod_id(m: &Value) -> &str {
+pub(crate) fn mod_id(m: &Value) -> &str {
     m["modId"].as_str().unwrap_or("")
 }
 
-fn mod_name(m: &Value) -> Value {
+pub(crate) fn mod_name(m: &Value) -> Value {
     json!(m["name"].as_str().unwrap_or(mod_id(m)))
 }
 
 /// Where a setting is in the "game" part of the config.
-fn setting<'a>(game: &'a Value, key: &str) -> &'a Value {
+pub(crate) fn setting<'a>(game: &'a Value, key: &str) -> &'a Value {
     if ["maxPlayers", "visible"].contains(&key) { &game[key] } else { &game["gameProperties"][key] }
 }
 
 /// "{16 hex digits}Missions/Name.conf"
-fn valid_scenario(id: &str) -> bool {
+pub(crate) fn valid_scenario(id: &str) -> bool {
     let parts = id.strip_prefix('{').and_then(|rest| rest.split_once('}'));
     parts.is_some_and(|(guid, path)| valid_id(guid) && path.ends_with(".conf") && id.len() <= 300 && !id.contains(char::is_control))
 }
 
 /// A readable name for a scenario file: "Missions/23_Campaign_Arland.conf" is "Conflict Arland".
-fn scenario_name(id: &str) -> String {
+pub fn scenario_name(id: &str) -> String {
     let file = match id.rsplit('/').next().unwrap_or(id).trim_end_matches(".conf") {
         "23_Campaign" => "Conflict_Everon", // the game's own names for these two
         "24_CombatOps" => "Combat_Ops_Arland",
@@ -485,7 +511,7 @@ pub(crate) fn epoch(t: SystemTime) -> f64 {
     t.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
-fn mtime(p: &Path) -> f64 {
+pub(crate) fn mtime(p: &Path) -> f64 {
     fs::metadata(p).and_then(|m| m.modified()).map_or(0.0, epoch)
 }
 
@@ -596,13 +622,13 @@ impl Panel {
             return bad("Set the config and profile in their own fields, not in the start options.");
         }
         let auto = Mutex::new(automation(&v["auto"])?);
-        Ok(Panel { dir, config, profile, args, lan: None, lock: Mutex::new(()), rcon: Mutex::new(None), auto, life: Mutex::default() })
+        Ok(Panel { dir, config, profile, args, lan: None, lock: Mutex::new(()), rcon: Mutex::new(None), auto, life: Mutex::default(), told_disk: Mutex::default() })
     }
 
     fn lan(profile: PathBuf, password: String) -> Panel {
         let (dir, config, args) = Default::default();
-        let (lock, rcon, auto, life) = Default::default();
-        Panel { dir, config, profile, args, lan: Some(password), lock, rcon, auto, life }
+        let (lock, rcon, auto, life, told_disk) = Default::default();
+        Panel { dir, config, profile, args, lan: Some(password), lock, rcon, auto, life, told_disk }
     }
 
     fn check_files(&self) -> Res<()> {
@@ -642,16 +668,20 @@ impl Panel {
 
     /// Mods that left the config, so they can be turned back on in the same place.
     pub(crate) fn off_path(&self) -> PathBuf {
-        let name = self.config_name();
-        self.config.with_file_name(if name == "config.json" { "panel-mods-off.json".into() } else { format!("panel-mods-off-{name}") })
+        self.beside("panel-mods-off")
     }
 
     pub(crate) fn presets_path(&self) -> PathBuf {
-        let name = self.config_name();
-        self.config.with_file_name(if name == "config.json" { "panel-presets.json".into() } else { format!("panel-presets-{name}") })
+        self.beside("panel-presets")
     }
 
-    fn backup_prefix(&self) -> String {
+    /// A file that Commander keeps next to the config. Servers that share a folder each have their own.
+    pub(crate) fn beside(&self, what: &str) -> PathBuf {
+        let name = self.config_name();
+        self.config.with_file_name(if name == "config.json" { format!("{what}.json") } else { format!("{what}-{name}") })
+    }
+
+    pub(crate) fn backup_prefix(&self) -> String {
         format!("{}.bak-", self.config_name())
     }
 
@@ -677,7 +707,7 @@ impl Panel {
     }
 
     /// Back up the config, remember mods that are about to leave it, then replace it.
-    fn save_config(&self, old: &Value, new: &Value) -> Res<()> {
+    pub(crate) fn save_config(&self, old: &Value, new: &Value) -> Res<()> {
         if old == new {
             return bad("Nothing to change.");
         }
@@ -703,7 +733,9 @@ impl Panel {
         };
         copy(&backup).map_err(fail("Can't make a backup, so nothing was changed"))?;
         write_atomic(&self.off_path(), &to_text(&json!(off))).map_err(fail("Can't save the turned-off mods"))?;
-        write_atomic(&self.config, &to_text(new)).map_err(fail("Can't write the server config"))
+        write_atomic(&self.config, &to_text(new)).map_err(fail("Can't write the server config"))?;
+        self.drop_old_backups();
+        Ok(())
     }
 
     fn check_rev(&self, body: &Value) -> Res<Value> {
@@ -1064,7 +1096,7 @@ impl Panel {
     }
 
     /// Backup files, newest first.
-    fn backup_files(&self) -> Vec<(String, f64)> {
+    pub(crate) fn backup_files(&self) -> Vec<(String, f64)> {
         let prefix = self.backup_prefix();
         let mut out: Vec<_> = fs::read_dir(self.config.with_file_name(""))
             .into_iter()
@@ -1136,7 +1168,7 @@ impl Panel {
         all.processes().values().find(|p| {
             let args = p.cmd();
             let name = args.first().and_then(|a| Path::new(a).file_name());
-            if !name.is_some_and(|n| n.to_string_lossy().starts_with(SERVER)) {
+            if !name.is_some_and(|n| n.to_string_lossy().starts_with(SERVER)) || !care::may_be_server(all, p, &[&self.config, &server_program(&self.dir)]) {
                 return false;
             }
             // The path may be relative to the folder it was started in, which other users' processes don't reveal.
@@ -1206,6 +1238,7 @@ impl Panel {
             .map_err(fail("Can't start the server"))?;
         let mut life = self.life.lock().unwrap();
         (life.run, life.fresh, life.asked, life.due) = (Some((child.id(), epoch(SystemTime::now()).floor())), true, false, false);
+        (life.ready, life.good) = (None, false); // this run has to prove its mods again
         life.note.clear();
         thread::spawn(move || child.wait());
         Ok(json!({"ok": true}))
@@ -1230,6 +1263,11 @@ impl Panel {
     }
 
     fn stop_and_start(&self) -> Res<Value> {
+        self.stop_and_wait()?;
+        self.spawn(None)
+    }
+
+    fn stop_and_wait(&self) -> Res<()> {
         self.stop(false)?;
         let begin = Instant::now();
         while self.find().is_some() {
@@ -1238,11 +1276,46 @@ impl Panel {
             }
             thread::sleep(Duration::from_millis(250));
         }
-        self.spawn(None)
+        Ok(())
+    }
+
+    /// The planned restart, with what the automation wants done in between. The server starts again even if that fails.
+    /// Says what was done and what went wrong. An update can take long, so nobody has to wait for the lock meanwhile.
+    fn planned_restart<'a>(&'a self, app: &Arc<App>, auto: &Value, guard: MutexGuard<'a, ()>) -> (MutexGuard<'a, ()>, Res<Value>, Vec<String>) {
+        let (mut guard, mut more) = (guard, vec![]);
+        if let Err(e) = self.stop_and_wait() {
+            return (guard, Err(e), more);
+        }
+        if auto["armaUpdate"] == true {
+            let mut life = self.life.lock().unwrap();
+            // The run is over and that is no crash; `watch` must not think about it while the lock is free.
+            (life.run, life.asked, life.note) = (None, false, "Updating the Arma server, it starts again after that".into());
+            drop(life);
+            drop(guard);
+            match app.update_and_wait(self) {
+                Ok(text) if text.contains("already") => {}
+                Ok(_) => more.push("The Arma server was updated.".into()),
+                Err((_, e)) => more.push(format!("The Arma server could not be updated: {e}")),
+            }
+            guard = self.lock.lock().unwrap();
+        }
+        match self.next_scenario(&auto["rotation"]) {
+            Ok(Some(name)) => more.push(format!("Now playing: {name}.")),
+            Ok(None) => {}
+            Err((_, e)) => more.push(format!("The scenario stays the same: {e}")),
+        }
+        let result = match self.find() {
+            Some(_) => Ok(json!({"ok": true})), // someone was faster
+            None => self.spawn(None),
+        };
+        if let Err((_, e)) = &result {
+            self.life.lock().unwrap().note = e.clone();
+        }
+        (guard, result, more)
     }
 
     /// The log of a run that began at `started`. The newest log can still be the previous run's.
-    fn log_since(&self, started: f64) -> Option<PathBuf> {
+    pub(crate) fn log_since(&self, started: f64) -> Option<PathBuf> {
         self.runs().first().map(|r| self.log_path(r)).filter(|l| mtime(l) >= started)
     }
 
@@ -1251,7 +1324,7 @@ impl Panel {
     }
 
     /// Notice starts, stops and crashes, then do what this server's automation says. Called every few seconds.
-    fn watch(&self, now: i32) {
+    fn watch(&self, app: &Arc<App>, now: i32) {
         let auto = self.auto.lock().unwrap().clone();
         let (webhook, times) = (auto["webhook"].as_str().unwrap_or(""), &auto["times"]);
         let names = auto["names"] == true && !webhook.is_empty();
@@ -1259,16 +1332,31 @@ impl Panel {
         let wants = |key: &str| desktop.is_some() && auto[key] == true;
         let join = wants("notifyJoin");
         let alerting = join || wants("notifyCrash") || wants("notifyStartStop");
-        if auto["crash"] != true && webhook.is_empty() && times.as_array().is_none_or(|t| t.is_empty()) && !alerting {
+        if auto["crash"] != true && webhook.is_empty() && times.as_array().is_none_or(|t| t.is_empty()) && !alerting && auto["safeMods"] != true && auto["backupSaves"] != true {
             return;
         }
         // Busy means the config is being saved, or the server is being started or restarted.
-        let Ok(guard) = self.lock.try_lock() else { return };
+        let Ok(mut guard) = self.lock.try_lock() else { return };
         let mut news: Vec<String> = vec![];
         // The same news for the desktop: the switch it belongs to, and a short text.
         let mut alerts: Vec<(&str, String)> = vec![];
+        if (alerting || !webhook.is_empty())
+            && let Some(free) = self.low_disk_news()
+        {
+            let text = format!("The disk is almost full: {} left.", care::gigabytes(free));
+            news.push(format!("has a problem. {text}"));
+            alerts.push(("notifyCrash", text));
+        }
         let found = self.find();
         let mut life = self.life.lock().unwrap();
+        if auto["backupSaves"] == true && life.saves_next.is_none_or(|t| t <= Instant::now()) {
+            let (wait, result) = self.back_up_by_itself();
+            life.saves_next = Some(Instant::now() + wait);
+            if let Err((_, e)) = result {
+                news.push(format!("could not back up its save games: {}", plain(&e)));
+                alerts.push(("notifyCrash", format!("Could not back up the save games: {e}")));
+            }
+        }
         let last = life.minute.replace(now);
         let first = last.is_none();
         life.due |= last.is_some_and(|last| is_due(times, last, now));
@@ -1276,7 +1364,7 @@ impl Panel {
             (Some(p), known) => {
                 if known.is_none_or(|k| k.0 != p.pid) {
                     let crashes = std::mem::take(&mut life.crashes);
-                    *life = Life { run: Some((p.pid, p.started)), fresh: !first, minute: Some(now), crashes, ..Life::default() };
+                    *life = Life { run: Some((p.pid, p.started)), fresh: !first, minute: Some(now), crashes, saves_next: life.saves_next, ..Life::default() };
                     if (names || join) && first {
                         life.players = self.players_since(p.started);
                     }
@@ -1285,6 +1373,12 @@ impl Panel {
                     life.players.clear();
                     news.push("started.".into());
                     alerts.push(("notifyStartStop", "Started.".into()));
+                }
+                if auto["safeMods"] == true && !life.good && self.proved(p.started, &mut life.ready) {
+                    life.good = true;
+                    if let Err((_, e)) = self.remember_good_mods() {
+                        life.note = e;
+                    }
                 }
                 // shortcut: reads the whole log each time, read only the new part if one session's log passes ~50 MB
                 let online = if names || join || life.due { self.players_since(p.started) } else { vec![] };
@@ -1303,18 +1397,20 @@ impl Panel {
                 if names || join {
                     life.players = online.clone();
                 }
-                if life.due && (auto["whenEmpty"] != true || online.is_empty()) {
+                if life.due && (auto["whenEmpty"] != true && auto["armaUpdate"] != true || online.is_empty()) {
                     life.due = false;
                     drop(life);
-                    let result = self.stop_and_start();
+                    let (again, result, more) = self.planned_restart(app, &auto, guard);
+                    guard = again;
                     self.life.lock().unwrap().fresh = false;
+                    let more: String = more.iter().map(|m| format!(" {m}")).collect();
                     alerts.push(match &result {
-                        Ok(_) => ("notifyStartStop", "Restarted as planned.".into()),
-                        Err((_, e)) => ("notifyCrash", format!("Could not do its planned restart: {e}")),
+                        Ok(_) => ("notifyStartStop", format!("Restarted as planned.{more}")),
+                        Err((_, e)) => ("notifyCrash", format!("Could not do its planned restart: {e}{more}")),
                     });
                     news.push(match result {
-                        Ok(_) => "restarted as planned.".into(),
-                        Err((_, e)) => format!("could not do its planned restart: {}", plain(&e)),
+                        Ok(_) => format!("restarted as planned.{}", plain(&more)),
+                        Err((_, e)) => format!("could not do its planned restart: {}{}", plain(&e), plain(&more)),
                     });
                     life = self.life.lock().unwrap();
                 }
@@ -1324,7 +1420,8 @@ impl Panel {
                 if processes().process(sysinfo::Pid::from_u32(pid)).is_some() {
                     return; // still closing, or its config file can't be found right now
                 }
-                (life.run, life.due, life.fresh) = (None, false, false);
+                (life.run, life.due, life.fresh, life.ready) = (None, false, false, None);
+                let unproved = !std::mem::take(&mut life.good);
                 let log = self.log_since(started);
                 if std::mem::take(&mut life.asked) || log.as_ref().is_some_and(|l| ended_well(&read_lossy(l))) {
                     news.push("stopped.".into());
@@ -1336,7 +1433,24 @@ impl Panel {
                     drop(life);
                     let mut text = "crashed.".to_string();
                     let mut short = "Crashed.".to_string();
-                    if auto["crash"] == true {
+                    let back = if auto["safeMods"] == true && unproved { self.go_back_to_good_mods() } else { Ok(vec![]) };
+                    if let Err((_, e)) = &back {
+                        text += &format!(" Could not go back to its older mods: {}", plain(e));
+                        short += &format!(" Could not go back to its older mods: {e}");
+                    }
+                    let back = back.unwrap_or_default().join(", ");
+                    if !back.is_empty() {
+                        let what = format!("It crashed after mod changes, so it went back to the versions that worked: {back}.");
+                        let result = self.spawn(None);
+                        let mut life = self.life.lock().unwrap();
+                        life.fresh = false;
+                        life.note = match result {
+                            Ok(_) => what,
+                            Err((_, e)) => format!("{what} {e}"),
+                        };
+                        text += &format!(" {}", plain(&life.note));
+                        short += &format!(" {}", life.note);
+                    } else if auto["crash"] == true {
                         let result = if often { bad(format!("Crashed {MAX_CRASHES} times in 10 minutes, so it stays off.")) } else { self.spawn(None) };
                         let mut life = self.life.lock().unwrap();
                         life.fresh = false;
@@ -1375,6 +1489,10 @@ impl Panel {
         }
     }
 
+    pub(crate) fn is_starting(&self) -> bool {
+        self.find().is_some_and(|p| self.log_since(p.started).is_none_or(|l| starting(&read_lossy(&l)).is_some()))
+    }
+
     fn lan_state(&self) -> Value {
         let mut out = json!({"name": "LAN game", "running": false, "admin": true});
         if let Some((p, log)) = self.hosted() {
@@ -1388,7 +1506,7 @@ impl Panel {
         out
     }
 
-    fn state(&self) -> Res<Value> {
+    pub(crate) fn state(&self) -> Res<Value> {
         if self.lan.is_some() {
             return Ok(self.lan_state());
         }
@@ -1397,7 +1515,7 @@ impl Panel {
         let mut out = json!({
             "name": game["name"], "scenario": scenario_name(game["scenarioId"].as_str().unwrap_or("")), "maxPlayers": game["maxPlayers"],
             "port": config["bindPort"].as_u64().unwrap_or(2001), "running": false, "admin": config["rcon"]["password"].is_string(),
-            "note": self.life.lock().unwrap().note,
+            "note": self.life.lock().unwrap().note, "lowDisk": self.low_disk(),
         });
         if let Some(p) = self.find() {
             out["running"] = json!(true);
@@ -1692,7 +1810,7 @@ fn parse_players(text: &str) -> Vec<(u32, String, String)> {
         .collect()
 }
 
-fn valid_version(v: &str) -> bool {
+pub(crate) fn valid_version(v: &str) -> bool {
     v.len() <= 32 && v.chars().all(|c| c.is_ascii_digit() || c == '.')
 }
 
@@ -1781,7 +1899,7 @@ fn search(query: &str, page: &str) -> Res<Value> {
     Ok(json!({"count": found["assets"]["count"], "mods": rows}))
 }
 
-fn read_lossy(p: &Path) -> String {
+pub(crate) fn read_lossy(p: &Path) -> String {
     String::from_utf8_lossy(&fs::read(p).unwrap_or_default()).into_owned()
 }
 
@@ -1871,7 +1989,7 @@ fn later(now: i64, line: &str) -> i64 {
 
 /// FPS, memory in MB and players from a line that the server writes because of -logStats.
 /// How far a server is with starting, from its log. None once players can join.
-fn starting(log: &str) -> Option<Value> {
+pub(crate) fn starting(log: &str) -> Option<Value> {
     let mut now = json!({"stage": "engine"});
     let mut count = 0;
     for line in log.lines() {
@@ -2313,13 +2431,20 @@ impl App {
         if wanted["webhook"].is_null() {
             wanted["webhook"] = old["webhook"].clone();
         }
-        // The page doesn't know the desktop switches, so missing ones stay as they are.
-        for key in ["notifyCrash", "notifyStartStop", "notifyJoin"] {
+        // An older Commander doesn't know all of these, so missing ones stay as they are.
+        for key in ["notifyCrash", "notifyStartStop", "notifyJoin", "safeMods", "rotation", "armaUpdate", "backupSaves"] {
             if wanted[key].is_null() {
                 wanted[key] = old[key].clone();
             }
         }
         let new = automation(&wanted)?;
+        let some = |key: &str| new[key].as_array().is_some_and(|a| !a.is_empty());
+        if (some("rotation") || new["armaUpdate"] == true) && !some("times") {
+            return bad("The scenario rotation and Arma updates happen at a planned restart. Add a time for one, or turn them off.");
+        }
+        if new["armaUpdate"] == true && in_steam_library(&panel.dir) {
+            return bad("This server is in your Steam library, so Steam updates it. Turn off the Arma updates here.");
+        }
         let webhook = new["webhook"].as_str().unwrap_or("");
         if !webhook.is_empty() && new["webhook"] != old["webhook"] && !post(webhook, "Commander will post here when the server starts, stops or crashes.") {
             return Err((502, "Discord didn't accept that link, so nothing was saved. Check the link and your internet connection.".into()));
@@ -2362,7 +2487,7 @@ pub(crate) struct Save {
     pub(crate) id: String,
     pub(crate) path: PathBuf,
     meta: Value,
-    time: u64,
+    pub(crate) time: u64,
     size: u64,
 }
 
@@ -2459,12 +2584,12 @@ impl Panel {
     }
 
     /// Commander's own copies, where the game never looks and never deletes.
-    fn save_backups(&self) -> PathBuf {
+    pub(crate) fn save_backups(&self) -> PathBuf {
         self.profile.join("commander-saves")
     }
 
     /// Backups by their folder name, newest first. Each holds one save.
-    fn backed_up(&self) -> Vec<(String, f64, Save)> {
+    pub(crate) fn backed_up(&self) -> Vec<(String, f64, Save)> {
         let found = folders_in(&self.save_backups(), "").into_iter();
         let mut out: Vec<_> = found.filter_map(|(name, dir)| Some((name, mtime(&dir), savepoints(&dir).pop()?))).collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
@@ -2485,7 +2610,7 @@ impl Panel {
             .into_iter()
             .map(|(name, made, save)| {
                 let mut out = row(&save);
-                (out["save"], out["id"], out["made"]) = (out["id"].take(), json!(name), json!(made));
+                (out["auto"], out["save"], out["id"], out["made"]) = (json!(name.starts_with(care::AUTOMATIC)), out["id"].take(), json!(name), json!(made));
                 out
             })
             .collect();
@@ -2494,16 +2619,18 @@ impl Panel {
 
     /// Save games are big, and only the owner can delete backups.
     pub fn helper_may_back_up(&self) -> Res<()> {
-        if self.backed_up().len() >= SAVE_BACKUPS_MOST {
+        // The automatic ones have their own limit.
+        if self.backed_up().iter().filter(|b| !b.0.starts_with(care::AUTOMATIC)).count() >= SAVE_BACKUPS_MOST {
             return Err((409, format!("There are {SAVE_BACKUPS_MOST} backups already. Ask the owner to delete old ones first.")));
         }
         Ok(())
     }
 
     /// Copy a save into a new backup and give the backup's name. It only gets that name when it is complete.
-    fn back_up(&self, save: &Save) -> Res<String> {
+    /// `kind` goes in front of the name.
+    pub(crate) fn back_up(&self, save: &Save, kind: &str) -> Res<String> {
         let all = self.save_backups();
-        let stem = stamp(epoch(SystemTime::now()) as u64);
+        let stem = format!("{kind}{}", stamp(epoch(SystemTime::now()) as u64));
         let mut name = stem.clone();
         let mut n = 2;
         while all.join(&name).exists() {
@@ -2534,7 +2661,7 @@ impl Panel {
             }
         }
         let replaced = match savepoints(&root).into_iter().find(|s| s.id == backup.id) {
-            Some(there) => Some(self.back_up(&there)?),
+            Some(there) => Some(self.back_up(&there, "")?),
             // A folder without a readable meta-info.json is not a save we can back up.
             None if target.exists() => return bad(format!("{} is damaged or still being written. Move it away first.", backup.id)),
             None => None,
@@ -2564,11 +2691,13 @@ impl Panel {
     /// Whether any server writes into our profile folder, also one with another config or one that is not listed.
     fn profile_in_use(&self) -> bool {
         let Ok(profile) = fs::canonicalize(&self.profile) else { return false };
-        processes().processes().values().any(|p| {
+        let all = processes();
+        all.processes().values().any(|p| {
             let args = p.cmd();
             let name = args.first().and_then(|a| Path::new(a).file_name());
             let used = args.iter().position(|a| a.eq_ignore_ascii_case("-profile")).and_then(|i| args.get(i + 1));
             name.is_some_and(|n| n.to_string_lossy().starts_with(SERVER))
+                && care::may_be_server(&all, p, &[&self.config, &server_program(&self.dir)])
                 && used.is_some_and(|u| fs::canonicalize(p.cwd().unwrap_or(&self.dir).join(u)).is_ok_and(|u| u == profile))
         })
     }
@@ -2581,7 +2710,7 @@ impl Panel {
         let save = || savepoints(&self.save_root()).into_iter().find(|s| s.id == id).ok_or((400, "No such save.".to_string()));
         let backup = || self.backed_up().into_iter().find(|b| b.0 == id).ok_or((400, "No such backup.".to_string()));
         match action {
-            "backup" => Ok(json!({"backup": self.back_up(&save()?)?})),
+            "backup" => Ok(json!({"backup": self.back_up(&save()?, "")?})),
             "restore" => {
                 let (_, _, save) = backup()?;
                 if self.find().is_some() || self.profile_in_use() {
@@ -2635,10 +2764,12 @@ fn steam_progress(line: &str) -> Option<(String, Option<f64>)> {
 /// Whether any Arma server runs from this folder, listed in Commander or not.
 fn runs_from(dir: &Path) -> bool {
     let Ok(dir) = fs::canonicalize(dir) else { return false };
-    processes().processes().values().any(|p| {
+    let all = processes();
+    all.processes().values().any(|p| {
         let Some(program) = p.cmd().first().map(Path::new) else { return false };
         let program = p.cwd().unwrap_or(&dir).join(program);
         program.file_name().is_some_and(|n| n.to_string_lossy().starts_with(SERVER))
+            && care::may_be_server(&all, p, &[&server_program(&dir)])
             && fs::canonicalize(&program).is_ok_and(|p| p.parent() == Some(&dir))
     })
 }
@@ -2708,6 +2839,18 @@ impl App {
         }
         let id = panel.id();
         self.start_job(panel.dir.clone(), move |_| Ok(id))
+    }
+
+    /// The same for the automation, which goes on when it is done. Gives what Steam said.
+    fn update_and_wait(self: &Arc<Self>, panel: &Panel) -> Res<String> {
+        self.update_server(panel)?;
+        loop {
+            thread::sleep(Duration::from_millis(500));
+            let job = self.job.lock().unwrap();
+            if !job.running {
+                return if job.error.is_empty() { Ok(job.text.clone()) } else { Err((502, job.error.clone())) };
+            }
+        }
     }
 
     /// Let Steam bring the folder up to date in the background, then call `done`, which gives the server's id.
@@ -2897,8 +3040,18 @@ fn set_startup(on: bool, port: u16) -> Res<()> {
 struct Update {
     version: String,
     notes: String,
+    /// The signature is next to it, with ".sig" at the end.
     url: String,
     sha256: String,
+}
+
+/// Whether `signature` was made with our key for exactly this file of this version, so an old one can't be sent out as new.
+fn is_signed(key: &str, file: &str, version: &str, sha256: &str, signature: &str) -> bool {
+    use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (Ok(key), Ok(signature)) = (STANDARD.decode(key), STANDARD.decode(signature.trim())) else { return false };
+    let signed = format!("commander update\n{file}\n{version}\n{sha256}\n");
+    UnparsedPublicKey::new(&ED25519, key).verify(signed.as_bytes(), &signature).is_ok()
 }
 
 fn version_key(v: &str) -> Option<[u32; 3]> {
@@ -2952,6 +3105,7 @@ fn newest_release(releases: &Value, current: &str, program: &str) -> Option<Upda
         .filter_map(|r| {
             let version = r["tag_name"].as_str()?.trim_start_matches('v');
             let asset = r["assets"].as_array()?.iter().find(|a| a["name"] == file.as_str())?;
+            let _signed = r["assets"].as_array()?.iter().find(|a| a["name"] == format!("{file}.sig"))?;
             let url = asset["browser_download_url"].as_str().filter(|u| u.starts_with(&from))?;
             let sha256 = asset["digest"].as_str()?.strip_prefix("sha256:")?;
             (sha256.len() == 64 && version_key(version)? > version_key(current)?).then(|| Update {
@@ -2988,7 +3142,7 @@ impl App {
         let Some(u) = find_update(self.program) else { return Err((502, "Couldn't find the update on GitHub. Try again later.".into())) };
         let program = env::current_exe().map_err(fail("Can't find Commander's own file"))?;
         let new = program.with_file_name(format!("{}-new{}", self.program, env::consts::EXE_SUFFIX));
-        let result = Self::download(&u, &new).and_then(|_| swap(&new, &program, &old_program(&program, self.program)).map_err(fail("Can't replace Commander")));
+        let result = Self::download(&u, &release_file(self.program), &new).and_then(|_| swap(&new, &program, &old_program(&program, self.program)).map_err(fail("Can't replace Commander")));
         if let Err(e) = result {
             let _ = fs::remove_file(&new);
             return Err(e);
@@ -3025,7 +3179,7 @@ impl App {
         Ok(json!({"ok": true}))
     }
 
-    fn download(u: &Update, to: &Path) -> Res<()> {
+    fn download(u: &Update, file: &str, to: &Path) -> Res<()> {
         let failed = |why: &str| Err((502, format!("The update was not installed: {why}")));
         // Creating the file first shows whether the folder is writable.
         fs::File::create(to).map_err(fail("Can't write next to Commander's own file"))?;
@@ -3036,6 +3190,10 @@ impl App {
         let sum = Sha256::digest(fs::read(to).map_err(fail("Can't read the update"))?);
         if sum.iter().map(|b| format!("{b:02x}")).collect::<String>() != u.sha256 {
             return failed("the download is damaged.");
+        }
+        let signature = curl(&["-f", "--max-time", "30"], &[format!("{}.sig", u.url)]).unwrap_or_default();
+        if !is_signed(SIGNED_BY, file, &u.version, &u.sha256, &String::from_utf8_lossy(&signature)) {
+            return failed("it isn't signed by Commander's maker, so it may be a fake. Your Commander stays as it is.");
         }
         #[cfg(unix)]
         fs::set_permissions(to, std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(fail("Can't make the update runnable"))?;
@@ -3099,6 +3257,7 @@ pub fn call(app: &Arc<App>, url: &str, body: Option<&Value>) -> Res<Value> {
             "scenarios" => panel()?.scenarios(),
             "presets" => panel()?.list_presets(),
             "auto" => Ok(app.automation(&*panel()?)),
+            "join" => panel()?.join_check(),
             _ => Err((404, "Not found".into())),
         };
     };
@@ -3188,17 +3347,18 @@ pub fn watch_all(app: &Arc<App>) {
             thread::sleep(Duration::from_secs(5));
             let (servers, now) = (watched.servers.lock().unwrap().clone(), minute_of_day());
             for p in servers {
-                thread::spawn(move || p.watch(now));
+                let app = watched.clone();
+                thread::spawn(move || p.watch(&app, now));
             }
         }
     });
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn panel(name: &str) -> Panel {
+    pub(crate) fn panel(name: &str) -> Panel {
         let dir = env::temp_dir().join(format!("commander-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -3428,7 +3588,7 @@ mod tests {
         let release = |tag: &str, url: &str, digest: Value| {
             let name = release_file("commander");
             json!({"tag_name": tag, "draft": false, "prerelease": false, "body": "Notes",
-                "assets": [{"name": name, "browser_download_url": url, "digest": digest}]})
+                "assets": [{"name": name, "browser_download_url": url, "digest": digest}, {"name": format!("{name}.sig")}]})
         };
         let good = format!("{GITHUB}/{REPO}/releases/download/x");
         let sha = json!(format!("sha256:{}", "a".repeat(64)));
@@ -3444,6 +3604,65 @@ mod tests {
     }
 
     #[test]
+    fn only_our_signature_counts() {
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let pair = Ed25519KeyPair::generate().unwrap();
+        let (key, sha) = (STANDARD.encode(pair.public_key()), "ab".repeat(32));
+        let signature = STANDARD.encode(pair.sign(format!("commander update\ncommander-x\n1.2.0\n{sha}\n").as_bytes()));
+        assert!(is_signed(&key, "commander-x", "1.2.0", &sha, &format!("{signature}\n")));
+        assert!(!is_signed(&key, "commander-server-x", "1.2.0", &sha, &signature), "another program");
+        assert!(!is_signed(&key, "commander-x", "1.3.0", &sha, &signature), "an old one as a new version");
+        assert!(!is_signed(&key, "commander-x", "1.2.0", &"cd".repeat(32), &signature));
+        assert!(!is_signed(SIGNED_BY, "commander-x", "1.2.0", &sha, &signature), "someone else's key");
+        for wrong in ["", "no base64!", "YWJj"] {
+            assert!(!is_signed(&key, "commander-x", "1.2.0", &sha, wrong));
+        }
+        assert_eq!(STANDARD.decode(SIGNED_BY).unwrap().len(), 32);
+    }
+
+    #[test]
+    fn a_new_run_has_to_prove_its_mods() {
+        let p = panel("proof");
+        let log = p.profile.join("logs/logs_2026-01-01_10-00-00/console.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, "10:00:00.000 BACKEND      : Required addons are ready to use.\n").unwrap();
+        let now = epoch(SystemTime::now());
+        let mut ready = None;
+        assert!(!p.proved(now - 60.0, &mut ready) && ready.is_none(), "it is still loading");
+        fs::write(&log, "10:00:00.000 DEFAULT      : Entered online game state.\n").unwrap();
+        assert!(!p.proved(now - 60.0, &mut ready) && ready.is_some(), "players can join, but it is young");
+        ready = Some(Instant::now() - Duration::from_secs(121));
+        assert!(p.proved(now - 60.0, &mut ready));
+        assert!(p.proved(now - 7200.0, &mut None), "it was on long before Commander");
+        fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    #[test]
+    fn older_programs_keep_the_new_automation() {
+        let dir = env::temp_dir().join(format!("commander-test-{}-auto", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(server_program(&dir), "").unwrap();
+        fs::write(dir.join("config.json"), r#"{"game": {}}"#).unwrap();
+        let app = App::load(0, dir.join("servers.json"), &[dir.clone()]);
+        let p = app.panels()[0].clone();
+        let id = "{0000000000000001}Missions/A.conf";
+        assert!(app.set_automation(&p, &json!({"rotation": [id]})).unwrap_err().1.contains("Add a time"));
+        assert!(app.set_automation(&p, &json!({"armaUpdate": true})).is_err());
+        app.set_automation(&p, &json!({"rotation": [id], "armaUpdate": true, "safeMods": true, "backupSaves": true, "times": ["06:00"]})).unwrap();
+        app.set_automation(&p, &json!({"crash": true, "times": ["07:00"]})).unwrap(); // what 1.1.0 sends
+        // As it is after a restart of Commander.
+        let app = App::load(0, dir.join("servers.json"), &[]);
+        let auto = app.automation(&app.panels()[0]);
+        for key in ["armaUpdate", "safeMods", "backupSaves", "crash"] {
+            assert_eq!(auto[key], true, "{key}");
+        }
+        assert_eq!((&auto["rotation"], &auto["times"]), (&json!([id]), &json!(["07:00"])));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn plans_and_reads_automation() {
         let times = json!(["00:01", "06:00"]);
         assert!(is_due(&times, 359, 360) && is_due(&times, 358, 361) && is_due(&times, 1439, 1));
@@ -3455,6 +3674,11 @@ mod tests {
         assert_eq!((&auto["times"], &auto["crash"], &auto["names"]), (&json!(["00:00", "06:05"]), &json!(true), &json!(false)));
         assert_eq!((&auto["notifyCrash"], &auto["notifyStartStop"], &auto["notifyJoin"]), (&json!(true), &json!(false), &json!(false)));
         assert_eq!(automation(&json!({"notifyCrash": false})).unwrap()["notifyCrash"], false);
+        let (a, b) = ("{0000000000000001}Missions/A.conf", "{0000000000000002}Missions/B.conf");
+        assert_eq!(automation(&json!({"rotation": [a, b, a.to_lowercase().replace("missions", "Missions")]})).unwrap()["rotation"], json!([a, b]));
+        assert!(automation(&json!({"rotation": ["../x"]})).is_err() && automation(&json!({"rotation": [1]})).is_err());
+        let many: Vec<_> = (0..care::ROTATION_MOST + 1).map(|i| format!("{{{i:016X}}}Missions/A.conf")).collect();
+        assert!(automation(&json!({"rotation": many})).is_err());
         assert!(["24:00", "6", "6:5", "-1:00"].iter().all(|t| automation(&json!({"times": [t]})).is_err()));
         assert_eq!(webhook_path("https://ptb.discord.com/api/webhooks/1/a-B_c"), Some("/api/webhooks/1/a-B_c"));
         let wrong = ["https://discord.com.evil.example/api/webhooks/1/a", "https://discord.com/api/webhooks/1/a\"\nurl", "https://discord.com/x"];

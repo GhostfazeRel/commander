@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
+use std::net::{IpAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -37,7 +38,7 @@ fn needs(path: &str, change: bool) -> Option<&'static str> {
         ("start" | "stop" | "restart" | "kill", true) => "power",
         ("history", false) | ("admin", true) => "players",
         ("mods" | "backups" | "presets", false) | ("mods" | "mods/add" | "mods/import" | "presets" | "updates" | "restore", true) => "mods",
-        ("settings" | "scenarios", false) | ("settings", true) => "settings",
+        ("settings" | "scenarios" | "join", false) | ("settings", true) => "settings",
         ("saves", _) => "saves",
         ("lines", false) => "logs",
         ("servers" | "servers/forget" | "admin/enable" | "job/install" | "job/update" | "job/cancel" | "move/file", true) => OWNER,
@@ -246,17 +247,30 @@ pub fn owner_code(dir: &Path, address: &str) -> Res<String> {
     Ok(code.to_string())
 }
 
-/// The address that other computers can reach this one at, as far as it can be found out.
-pub fn find_address() -> String {
-    // Asking for a route sends nothing. On most rented machines this is the public address already.
-    let own = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("1.1.1.1:53").and_then(|_| s.local_addr())).map(|a| a.ip()).ok();
-    if let Some(std::net::IpAddr::V4(ip)) = own
-        && !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || (ip.octets()[0] == 100 && ip.octets()[1] & 0xC0 == 64))
-    {
-        return ip.to_string();
+/// This computer's address on its own network. On most rented machines that is the public one.
+pub(crate) fn own_address() -> Option<IpAddr> {
+    // Asking for a route sends nothing.
+    UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("1.1.1.1:53").and_then(|_| s.local_addr())).map(|a| a.ip()).ok()
+}
+
+pub(crate) fn is_public(ip: IpAddr) -> bool {
+    let IpAddr::V4(ip) = ip else { return false };
+    !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || (ip.octets()[0] == 100 && ip.octets()[1] & 0xC0 == 64))
+}
+
+/// The address of this internet connection. Behind a router only a website can tell.
+pub(crate) fn public_address(own: Option<IpAddr>) -> Option<String> {
+    if let Some(own) = own.filter(|a| is_public(*a)) {
+        return Some(own.to_string());
     }
     let seen = curl(&["-f", "--max-time", "6"], &[PUBLIC_ADDRESS.to_string()]).and_then(|b| String::from_utf8(b).ok()).map(|t| t.trim().to_string());
-    seen.filter(|a| a.parse::<std::net::IpAddr>().is_ok()).or(own.map(|a| a.to_string())).unwrap_or_default()
+    seen.filter(|a| a.parse::<IpAddr>().is_ok())
+}
+
+/// The address that other computers can reach this one at, as far as it can be found out.
+pub fn find_address() -> String {
+    let own = own_address();
+    public_address(own).or(own.map(|a| a.to_string())).unwrap_or_default()
 }
 
 impl App {
