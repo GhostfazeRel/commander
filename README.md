@@ -10,9 +10,10 @@ Closing the window leaves it running in the tray.
 - **Mods:** search the Arma Workshop and add mods together with the mods they need, turn them on or off, change versions, update or delete them. Warns when another mod still needs one.
 - **Start progress:** see which mod the server is downloading or updating, how far it is, and when players can join.
 - **Problems:** errors that the 5 runs before did not have come first, and the crash reason is shown at the top.
-- **Undo:** every save first copies the config. Restore any copy with one click.
-- **Save games:** back them up, put a backup back, or start the server from an older one.
-- **Automation:** start the server again after a crash, restart it at set times (also only once nobody is playing), and post to Discord when it starts, stops or crashes.
+- **Can't join?** Finds what keeps your friends out, says how to fix it, and shows the address for Direct Join.
+- **Undo:** every save first copies the config. Restore any of the newest 50 copies with one click.
+- **Save games:** back them up, also automatically, put a backup back, or start the server from an older one.
+- **Automation:** start the server again after a crash, go back to the old mods if new ones crash it, restart it at set times (also only once nobody is playing), take turns with scenarios, update the Arma server, and post to Discord when it starts, stops or crashes.
 - **Share mod lists:** copy yours as text, or paste a friend's and see what changes first.
 - **Full log:** follow it live, search it, or show only the errors.
 - **Admin:** list, kick, ban and unban players, also ones who already left. The player history shows who played, when and for how long.
@@ -21,7 +22,7 @@ Closing the window leaves it running in the tray.
 - **Cloud servers:** control servers on a rented machine from your PC, and copy one from your PC to there, see [below](#cloud-servers).
 - **Helpers:** friends control your servers from their own Commander, with only the rights you give them, see [below](#helpers).
 - **LAN games (beta):** host from the game's own menu and the game shows up in Commander by itself, see [below](#lan-games-beta).
-- **Updates itself:** asks when a new version is out, checks its SHA-256, installs it and restarts. Servers keep running.
+- **Updates itself:** asks when a new version is out, checks its SHA-256 and signature, installs it and restarts. Servers keep running.
 
 ## Install
 
@@ -87,13 +88,23 @@ Open **Automation** in Commander. It works while Commander is running, also with
 
 - **After a crash** the server starts again, but stays off after 3 crashes in 10 minutes. Stop the server with Commander's own button: a server that is killed in another way counts as crashed.
 - **Planned restarts** use the computer's own time, and don't warn the players first.
+- **Arma updates** happen at a planned restart, and always wait until nobody is playing. An Arma update can't be undone, and mods may need an update after it. Servers in your Steam library are updated by Steam.
+- **Scenario rotation** loads the next scenario of your list at each planned restart. The mods stay the same.
+- **Going back to old mods:** once the server ran for two minutes with players able to join, Commander remembers the versions of its mods. If a later start crashes before that point and mods changed, those get their old versions back, once. They keep them until you update them. It needs the old version to still be on the Workshop, and leaves out mods that aren't in your list and only came along because another mod needs them.
+- **Low disk space** (less than 5 GB) is shown in Commander, and told on the desktop and in Discord if you use those.
 - **Discord** needs a webhook link of your channel. Crash messages contain the last entry of the crash log. Player names are only posted if you turn that on.
 
 ## Save games
 
 Open **Saves** in Commander. The game makes the saves itself, and deletes old ones after a while; a backup stays until you delete it.
 **Start from here** counts for that one start: later starts and restarts, also after a crash, load what the game would load on its own.
-Backups are in `commander-saves` in the server's profile folder.
+Backups are in `commander-saves` in the server's profile folder. With **Back up the newest save game every 6 hours** in Automation, Commander makes them by itself.
+It keeps the newest 10 of those; the ones you make yourself stay until you delete them.
+
+## Friends can't join
+
+Press **Can't join?** in the Server box. Commander checks if the server is ready and listens on its port, and its address, limits, password and visibility. Two things it can't check
+from your computer: the port in your router and the firewall. It tells you which port that is.
 
 ## Cloud servers
 
@@ -152,10 +163,12 @@ Workshop, and mods are programs that run on your server, so give that right only
 - Every PC gets its own key. The other side keeps only a hash of it, and checks the rights for every single request.
 - Codes work once and run out. Wrong keys, floods and half-open connections are cut off.
 - Someone who gets into your PC's user account can use its keys, like they could use your SSH keys. Then log in to the cloud machine, run `commander-server code`, connect again and remove the old PC under **Helpers**.
-- To find out its own address for a code, Commander asks `https://api.ipify.org` when the computer is behind a router.
+- To find out its own address for a code, Commander asks `https://api.ipify.org` when the computer is behind a router. **Can't join?** does the same.
 
 ## Good to know
 
+- Updates since 1.2.0 are signed with a key that is not on GitHub. Commander refuses an update without that signature.
+- A program only counts as your server if you, the system, or the owner of its files started it.
 - Changes apply after a server restart.
 - "Turn on admin controls" adds an `rcon` block to the config with a random password, reachable from that machine only.
 - Server passwords are never shown or sent to helpers (only the LAN game line shows its own password), but config backups (`<config>.bak-panel-<date>`) contain them, like the config itself.

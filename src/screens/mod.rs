@@ -4,6 +4,7 @@
 pub mod admin;
 pub mod automation;
 pub mod helpers;
+pub mod join;
 pub mod log;
 pub mod mods;
 pub mod saves;
@@ -18,6 +19,7 @@ pub struct Screens {
     pub admin: admin::State,
     pub automation: automation::State,
     pub helpers: helpers::State,
+    pub join: join::State,
     pub log: log::State,
     pub mods: mods::State,
     pub saves: saves::State,
@@ -36,6 +38,7 @@ impl Screens {
 pub fn draw(w: &mut Window) {
     admin::draw(w);
     automation::draw(w);
+    join::draw(w);
     log::draw(w);
     mods::draw(w);
     saves::draw(w);

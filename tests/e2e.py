@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the real program against a stand-in server, a stand-in game that hosts, and a pretend GitHub, on Linux and Windows.
 No Arma server or game is started. Usage: python3 tests/e2e.py"""
-import datetime, hashlib, http.server, json, os, pathlib, platform, shutil, socket, struct, subprocess, sys, tempfile, threading, time, zlib
+import base64, datetime, hashlib, http.server, json, os, pathlib, platform, shutil, socket, struct, subprocess, sys, tempfile, threading, time, zlib
 import urllib.error, urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -29,9 +29,25 @@ DOCUMENTS = tmp / "Documents" if WINDOWS else PROTON / "pfx/drive_c/users/steamu
 GREG = "01234567-89ab-cdef-0123-456789abcdef"
 
 
+def openssl(*args):
+    return subprocess.run(["openssl", *args], check=True, capture_output=True).stdout
+
+
+for who in ("maker", "stranger"):
+    openssl("genpkey", "-algorithm", "ed25519", "-out", tmp / f"{who}.pem")
+
+
+def signature(who, name, version, sha):
+    """The same as release.sh makes."""
+    note = tmp / f"to-sign-{threading.get_ident()}"
+    note.write_bytes(f"commander update\n{name}\n{version}\n{sha}\n".encode())
+    return base64.b64encode(openssl("pkeyutl", "-sign", "-rawin", "-inkey", tmp / f"{who}.pem", "-in", note))
+
+
 def build(version):
     env = dict(os.environ, COMMANDER_TEST_VERSION=version, COMMANDER_TEST_GITHUB=f"http://127.0.0.1:{HUB}",
-               COMMANDER_TEST_DOCUMENTS=str(DOCUMENTS))
+               COMMANDER_TEST_DOCUMENTS=str(DOCUMENTS),
+               COMMANDER_TEST_KEY=base64.b64encode(openssl("pkey", "-in", tmp / "maker.pem", "-pubout", "-outform", "DER")[-32:]).decode())
     subprocess.run(["cargo", "build", "--release", "--target-dir", ROOT / "target/e2e"], cwd=ROOT, env=env, check=True)
     for name in ("commander", "commander-server"):
         shutil.copy(ROOT / f"target/e2e/release/{name}{EXE}", built(name, version))
@@ -71,6 +87,7 @@ build("0.0.1")
 program = tmp / f"commander{EXE}"
 shutil.copy(built("commander", "0.0.1"), program)
 damaged = True
+signer = "stranger"
 posts = []  # what Discord got
 
 
@@ -83,6 +100,9 @@ class Hub(http.server.BaseHTTPRequestHandler):
         data = b"127.0.0.1" if self.path == "/" else built(program, "9.9.9").read_bytes()
         if self.path.startswith("/client/installer/"):
             data = (tmp / self.path.rsplit("/", 1)[1]).read_bytes()
+        if self.path.endswith(".sig"):
+            name = self.path.rsplit("/", 1)[1][:-4]
+            data = signature(signer, name, "9.9.9", hashlib.sha256(data).hexdigest())
         if "/repos/" in self.path:
             arch = {"AMD64": "x86_64", "arm64": "aarch64"}.get(platform.machine(), platform.machine())
             assets = []
@@ -90,7 +110,7 @@ class Hub(http.server.BaseHTTPRequestHandler):
                 name = f"{program}-{'windows' if WINDOWS else 'linux'}-{arch}{EXE}"
                 digest = "sha256:" + ("0" * 64 if damaged else hashlib.sha256(built(program, "9.9.9").read_bytes()).hexdigest())
                 url = f"http://127.0.0.1:{HUB}/GhostfazeRel/commander/releases/download/v9.9.9/{name}"
-                assets.append({"name": name, "digest": digest, "browser_download_url": url})
+                assets += [{"name": name, "digest": digest, "browser_download_url": url}, {"name": name + ".sig"}]
             data = json.dumps([{"tag_name": "v9.9.9", "draft": False, "prerelease": False, "body": "Notes", "assets": assets}]).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
@@ -279,12 +299,23 @@ def save_games():
     print("ok: save games", flush=True)
 
 
+def pid():
+    if WINDOWS:
+        return int(subprocess.run(["powershell", "-c", "(Get-Process ArmaReforgerServer).Id"], capture_output=True, text=True).stdout)
+    return int(subprocess.run(["pgrep", "-f", str(folder / "ArmaReforgerServer")], capture_output=True, text=True).stdout.split()[0])
+
+
+def kill():
+    subprocess.run(["taskkill", "/F", "/PID", str(pid())] if WINDOWS else ["kill", "-9", str(pid())], check=True, capture_output=True)
+
+
+def said(text):
+    return any(text in p for p in posts)
+
+
 def automation():
     hook = f"http://127.0.0.1:{HUB}/api/webhooks/1/good-token"
     logs = folder / "profile/logs"
-    pid = lambda: int(subprocess.run(["powershell", "-c", "(Get-Process ArmaReforgerServer).Id"], capture_output=True, text=True).stdout) if WINDOWS \
-        else int(subprocess.run(["pgrep", "-f", str(folder / "ArmaReforgerServer")], capture_output=True, text=True).stdout.split()[0])
-    kill = lambda: subprocess.run(["taskkill", "/F", "/PID", str(pid())] if WINDOWS else ["kill", "-9", str(pid())], check=True, capture_output=True)
 
     def run_log(name, text, crash=""):
         (logs / name).mkdir(parents=True)
@@ -295,7 +326,8 @@ def automation():
     call("auto" + server, {"webhook": "https://evil.example/api/webhooks/1/x"}, fails="not a Discord webhook")
     call("auto" + server, {"webhook": hook.replace("good", "bad")}, fails="didn't accept")
     assert call("auto" + server) == {"crash": False, "times": [], "whenEmpty": False, "names": False, "webhook": False,
-                                     "notifyCrash": True, "notifyStartStop": False, "notifyJoin": False, "startup": False}
+                                     "notifyCrash": True, "notifyStartStop": False, "notifyJoin": False, "startup": False,
+                                     "safeMods": False, "rotation": [], "armaUpdate": False, "backupSaves": False}
     call("auto" + server, {"crash": True, "webhook": hook, "names": True, "startup": True})
     assert "will post here" in posts.pop()
     saved = call("auto" + server)
@@ -311,7 +343,6 @@ def automation():
     assert call("auto" + server)["crash"], "editing a server keeps its automation"
 
     time.sleep(6)
-    said = lambda text: any(text in p for p in posts)
     call("start" + server, {})
     until("Discord hears about the start", lambda: said("**Stand-in** started."))
     run_log("logs_2026-01-02_10-00-00", "10:00:00.000 NETWORK      : ### Connecting player: connectionID=1, Name=Al_\n",
@@ -356,6 +387,86 @@ def automation():
     assert call("auto" + server)["webhook"] is False
     shutil.rmtree(logs)
     print("ok: automation", flush=True)
+
+
+def looks_after():
+    """Mods that crash the server, taking turns with scenarios, Arma updates, save backups, and who may be a server."""
+    hook = f"http://127.0.0.1:{HUB}/api/webhooks/1/good-token"
+    on_disk = lambda: json.loads(config.read_bytes())["game"]
+    good = folder / "panel-good-mods.json"
+
+    def downloaded(letter, version):
+        addon = folder / f"profile/addons/Mod_{letter * 16}"
+        addon.mkdir(parents=True, exist_ok=True)
+        (addon / "ServerData.json").write_text(json.dumps({"id": letter * 16, "revision": {"version": version}}), encoding="utf-8-sig")
+
+    call("stop" + server, {})
+    until("server stopped before the new automation", lambda: not state()["running"])
+    downloaded("A", "1.0.0")
+    downloaded("B", "1.0.0")
+    call("auto" + server, {"safeMods": True, "webhook": hook})
+    call("start" + server, {})
+    until("a good run is remembered", lambda: json.loads(good.read_text()) == {"A" * 16: "1.0.0", "B" * 16: "1.0.0"}, 30)
+    time.sleep(1)
+    call("mods" + server, {"rev": call("mods" + server)["rev"], "changes": [{"modId": "A" * 16, "on": True, "version": "2.0.0"}]})
+    downloaded("A", "2.0.0")
+    posts.clear()
+    call("restart" + server, {})
+    old = pid()
+    kill()
+    until("goes back to the mods that worked", lambda: state()["running"] and pid() != old and on_disk()["mods"][0]["version"] == "1.0.0", 25)
+    until("says which mods", lambda: said("Mod A 2.0.0 → 1.0.0"))
+    assert "went back" in state()["note"], state()
+    downloaded("A", "1.0.0")
+    old = pid()
+    kill()
+    time.sleep(12)
+    assert not state()["running"], "with the good mods it is a normal crash"
+
+    turns = ["{ECC61978EDCC2B5A}Missions/23_Campaign.conf", "{59AD59368755F41A}Missions/21_GM_Eden.conf"]
+    call("auto" + server, {"rotation": turns}, fails="Add a time")
+    posts.clear()
+    soon = datetime.datetime.now() + datetime.timedelta(seconds=80)
+    call("auto" + server, {"times": [soon.strftime("%H:%M")], "rotation": turns, "armaUpdate": True, "safeMods": False})
+    call("start" + server, {})
+    until("server runs for its update", lambda: state()["running"])
+    old, backups = pid(), len(call("backups" + server)["backups"])
+    until("updates and takes the next scenario", lambda: said("restarted as planned. Now playing: ") and pid() != old, 120)
+    assert on_disk()["scenarioId"] == turns[0] and len(call("backups" + server)["backups"]) == backups
+    assert "up to date" in call("job")["text"] and not said("crashed") and not said("stopped"), (call("job"), posts)
+
+    save = folder / "profile/profile/.save/game/21-GM-Eden/playthrough000/savepoint001"
+    save.mkdir(parents=True)
+    (save / "meta-info.json").write_text(json.dumps({"m_Id": GREG, "m_iSavedAtUnix": 1795026385, "m_sMissionResource": turns[1]}))
+    automatic = lambda: sum(b["auto"] for b in call("saves" + server)["backups"])
+    call("auto" + server, {"times": [], "rotation": [], "armaUpdate": False, "backupSaves": True})
+    until("saves are backed up by themselves", lambda: automatic() == 1, 30)
+    time.sleep(11)
+    assert automatic() == 1, "the same save only once"
+
+    checks = {c["title"]: c["state"] for c in call("join" + server)["checks"]}
+    assert checks["The server is running"] == "ok" and checks["The server doesn't listen for players"] == "bad", checks
+    call("stop" + server, {})
+    until("server stopped again", lambda: not state()["running"])
+    if INSTALL and not WINDOWS:
+        fake = pathlib.Path("/tmp/ArmaReforgerServer-fake")
+        shutil.copy(folder / "ArmaReforgerServer", fake)
+        fake.chmod(0o755)
+        stranger = subprocess.Popen(["sudo", "-u", "nobody", str(fake), "-config", str(config)], cwd="/tmp", stderr=subprocess.DEVNULL)
+        time.sleep(3)
+        there_is_one = subprocess.run(["pgrep", "-u", "nobody", "-f", "ArmaReforgerServer-fake"]).returncode == 0
+        assert there_is_one and not state()["running"], "another user's program is not our server"
+        subprocess.run(["sudo", "pkill", "-u", "nobody", "-f", "ArmaReforgerServer-fake"])
+        stranger.wait()
+        print("ok: a stranger's program doesn't count", flush=True)
+    call("auto" + server, {"webhook": "", "backupSaves": False})
+    for left in ("profile/profile", "profile/addons", "profile/commander-saves"):
+        shutil.rmtree(folder / left, ignore_errors=True)
+    good.unlink()
+    config.write_bytes(original)
+    call("start" + server, {})
+    until("server runs after the new automation", lambda: state()["running"])
+    print("ok: looks after the server", flush=True)
 
 
 def app_mode():
@@ -647,6 +758,7 @@ try:
     automation()
     call("start" + server, {})
     install()
+    looks_after()
     call("restart" + server, {})
     until("server restarted", lambda: state()["running"] and state()["uptime"] < 10)
 
@@ -654,6 +766,9 @@ try:
     call("update", {}, fails="damaged")
     assert call("update")["current"] == "0.0.1"
     damaged = False
+    call("update", {}, fails="isn't signed")
+    assert call("update")["current"] == "0.0.1"
+    signer = "maker"
     call("update", {})
     until("updated itself", lambda: call("update")["current"] == "9.9.9")
     assert state()["running"], "an update must not stop the server"

@@ -50,8 +50,24 @@ jobs:
             [ "v$("dist/$name-linux-x86_64" --version)" = "$GITHUB_REF_NAME" ]
             [ -f "dist/$name-windows-x86_64.exe" ]
           done
+      # sign.sh puts the signatures into a draft release from the maker's PC. Without the right ones nothing is published.
+      - run: |
+          for i in $(seq 600); do
+            rm -rf signed
+            gh release download "$GITHUB_REF_NAME" --pattern "*.sig" --dir signed && [ "$(ls signed | wc -l)" = 4 ] && break
+            sleep 30
+          done
+          key="$(sed -n 's/^    None => "\([A-Za-z0-9+/]\{43\}=\)",$/\1/p' src/server.rs)"
+          { printf '\060\052\060\005\006\003\053\145\160\003\041\000'; echo "$key" | base64 -d; } > key.der
+          for file in dist/*; do
+            name="$(basename "$file")"
+            printf 'commander update\n%s\n%s\n%s\n' "$name" "${GITHUB_REF_NAME#v}" "$(sha256sum "$file" | cut -d' ' -f1)" > note
+            base64 -d "signed/$name.sig" > raw.sig
+            openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey key.der -in note -sigfile raw.sig
+          done
           git log -1 --format=%b > notes.txt
-          gh release create "$GITHUB_REF_NAME" dist/* --title "Commander ${GITHUB_REF_NAME#v}" --notes-file notes.txt
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          gh release edit "$GITHUB_REF_NAME" --title "Commander ${GITHUB_REF_NAME#v}" --notes-file notes.txt --draft=false --latest
         env:
           GH_TOKEN: ${{ github.token }}
   # Installs the new release the way people do.

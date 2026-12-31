@@ -1340,23 +1340,8 @@ impl Panel {
         let mut news: Vec<String> = vec![];
         // The same news for the desktop: the switch it belongs to, and a short text.
         let mut alerts: Vec<(&str, String)> = vec![];
-        if (alerting || !webhook.is_empty())
-            && let Some(free) = self.low_disk_news()
-        {
-            let text = format!("The disk is almost full: {} left.", care::gigabytes(free));
-            news.push(format!("has a problem. {text}"));
-            alerts.push(("notifyCrash", text));
-        }
         let found = self.find();
         let mut life = self.life.lock().unwrap();
-        if auto["backupSaves"] == true && life.saves_next.is_none_or(|t| t <= Instant::now()) {
-            let (wait, result) = self.back_up_by_itself();
-            life.saves_next = Some(Instant::now() + wait);
-            if let Err((_, e)) = result {
-                news.push(format!("could not back up its save games: {}", plain(&e)));
-                alerts.push(("notifyCrash", format!("Could not back up the save games: {e}")));
-            }
-        }
         let last = life.minute.replace(now);
         let first = last.is_none();
         life.due |= last.is_some_and(|last| is_due(times, last, now));
@@ -1476,7 +1461,23 @@ impl Panel {
                 }
             }
         }
-        drop(life);
+        let look_at_saves = auto["backupSaves"] == true && life.saves_next.is_none_or(|t| t <= Instant::now());
+        drop(life); // copying a save can take a moment, and the window asks for the state meanwhile
+        if look_at_saves {
+            let (wait, result) = self.back_up_by_itself();
+            self.life.lock().unwrap().saves_next = Some(Instant::now() + wait);
+            if let Err((_, e)) = result {
+                news.push(format!("could not back up its save games: {}", plain(&e)));
+                alerts.push(("notifyCrash", format!("Could not back up the save games: {e}")));
+            }
+        }
+        if (alerting || !webhook.is_empty())
+            && let Some(free) = self.low_disk_news()
+        {
+            let text = format!("The disk is almost full: {} left.", care::gigabytes(free));
+            news.push(format!("has a problem. {text}"));
+            alerts.push(("notifyCrash", text));
+        }
         drop(guard);
         if !webhook.is_empty() && !news.is_empty() {
             let name = self.read_config().map_or(Value::Null, |c| c.0["game"]["name"].clone());

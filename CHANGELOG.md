@@ -2,6 +2,20 @@
 
 `+` added, `=` changed, `-` removed
 
+## 1.2.0
+
+```diff
++ Safe mod updates: if new mod versions crash the server while it starts, Commander puts the old ones back and starts it again
++ Scenario rotation: pick scenarios, and each planned restart loads the next one
++ Automatic Arma updates: at a planned restart, once nobody is playing
++ Automatic save backups: the newest save every 6 hours, the last 10 are kept
++ "Can't join?" in the Server box: checks what keeps your friends out, says how to fix it, and gives you the address for Direct Join
++ Warning when the server's disk is almost full, also on the desktop and in Discord
+= Updates of Commander are signed. A fake one is refused, even if someone gets into the GitHub account
+= Only the newest 50 config backups that Commander made are kept. Backups you made by hand are never deleted
+= Programs of other users on the same computer can't pretend to be your server any more
+```
+
 ## 1.1.0
 
 ```diff

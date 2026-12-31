@@ -97,7 +97,7 @@ pub fn draw(w: &mut Window) {
             ui.label(dim("None yet."));
         }
         for b in backups {
-            row(ui, b, format!("Saved {} · backed up {}", when(b, "time").to_lowercase(), when(b, "made").to_lowercase()), |ui| {
+            row(ui, b, format!("Saved {} · {} {}", when(b, "time").to_lowercase(), if b["auto"] == true { "automatic backup" } else { "backed up" }, when(b, "made").to_lowercase()), |ui| {
                 let id = text(b, "id").to_string();
                 if owner && ui.add_enabled(!busy, danger_button("Delete")).clicked() {
                     let id = id.clone();

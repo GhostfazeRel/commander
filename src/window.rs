@@ -616,7 +616,17 @@ impl Window {
             ui.painter().vline(column(i).left(), rect.shrink(1.0).y_range(), Stroke::new(1.0, LINE));
         }
         ui.scope_builder(UiBuilder::new().max_rect(column(0).shrink2(vec2(26.0, 18.0))), |ui| {
-            ui.horizontal(|ui| ui.label(label("Server")));
+            ui.horizontal(|ui| {
+                ui.label(label("Server"));
+                if !self.state.is_null() && self.server != "lan" && self.may("settings") {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let link = ui.add(Button::new(RichText::new("Can't join?").font(mono(11.0)).color(DIM).underline()).frame(false).min_size(vec2(0.0, 18.0)));
+                        if link.on_hover_text("Find out why friends can't join").clicked() {
+                            screens::join::open(self);
+                        }
+                    });
+                }
+            });
             let (word, color) = if self.state.is_null() { ("--", TEXT) } else if self.starting().is_some() { ("Starting", WARN) } else if on { ("Running", MINT) } else if self.server == "lan" { ("Ended", TEXT) } else { ("Stopped", TEXT) };
             ui.label(readout(word, color));
             if on {
@@ -990,10 +1000,18 @@ impl eframe::App for Window {
         let (area, gap) = (all.shrink(20.0), 16.0);
         let row = |top: f32, height: f32| Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), height));
         let header = row(area.top(), 80.0);
-        let speed = row(header.bottom() + gap, 168.0);
+        let low = self.state["lowDisk"].as_f64();
+        let warning = row(header.bottom() + gap, 44.0);
+        let speed = row(if low.is_some() { warning.bottom() } else { header.bottom() } + gap, 168.0);
         let foot = Rect::from_min_max(pos2(area.left(), area.bottom() - 14.0), area.max);
         let body = Rect::from_min_max(pos2(area.left(), speed.bottom() + gap), pos2(area.right(), foot.top() - 12.0));
         self.draw_header(ui, header);
+        if let Some(free) = low {
+            panel(ui, warning, vec2(26.0, 0.0), |ui| {
+                let words = format!("The server's disk is almost full: {:.1} GB left. Saves, logs and mod updates can fail. Delete old files there.", free / 1e9);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(Label::new(RichText::new(words).color(WARN)).truncate()));
+            });
+        }
         self.draw_speed(ui, speed);
         let (mods, logs) = (self.server != "lan" && self.may("mods"), self.may("logs"));
         // Before the first server is known, the panels are drawn empty.
@@ -1151,6 +1169,15 @@ pub mod tests {
             h.get_by_label(text);
         }
         shot(&mut h, "running");
+        h.state_mut().state["lowDisk"] = json!(3_200_000_000u64);
+        h.set_size(vec2(1060.0, 640.0));
+        h.run_steps(5);
+        assert!(h.query_by_label_contains("almost full: 3.2 GB left").is_some());
+        shot(&mut h, "low-disk-small");
+        h.state_mut().state["lowDisk"] = Value::Null;
+        h.set_size(vec2(1400.0, 880.0));
+        h.run_steps(5);
+        assert!(h.query_by_label_contains("almost full").is_none());
         h.get_by_label("Stop").click();
         h.run_steps(5);
         h.get_by_label("3 players online will be disconnected.");
