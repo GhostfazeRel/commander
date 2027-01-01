@@ -1,7 +1,7 @@
 name: Build
 on:
   push:
-    branches: [main, next] # next: a version that is being tested
+    branches: [main]
     tags: ["v*"]
   pull_request:
 permissions:
